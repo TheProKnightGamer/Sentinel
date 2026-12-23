@@ -1,0 +1,229 @@
+plugins {
+    id 'java-library'
+    id 'eclipse'
+    id 'idea'
+    id 'maven-publish'
+    id 'net.minecraftforge.gradle' version '[6.0.24,6.2)'
+    id 'org.spongepowered.mixin' version '0.7.+'
+}
+
+version = mod_version
+group = mod_group_id
+
+base {
+    archivesName = mod_id
+}
+
+// Mojang ships Java 17 to end users in 1.20.1, so mods should target Java 17.
+java.toolchain.languageVersion = JavaLanguageVersion.of(17)
+
+minecraft {
+    // Official Mojang names — the same naming the NeoForge 1.21.11 sources used, so the ported code reads
+    // identically. To additionally get Parchment parameter names/javadoc (IDE comfort only; it does not
+    // change the compiled artifact), add the 'org.parchmentmc.librarian.forgegradle' plugin, the
+    // https://maven.parchmentmc.org repository, and swap the line below for:
+    //   mappings channel: 'parchment', version: "${parchment_mappings_version}-${parchment_minecraft_version}"
+    mappings channel: 'official', version: minecraft_version
+
+    // Access Transformers, if ever needed:
+    // accessTransformer = file('src/main/resources/META-INF/accesstransformer.cfg')
+
+    runs {
+        configureEach {
+            workingDirectory project.file('run')
+            property 'forge.logging.markerselection', 'SCAN,REGISTRIES,REGISTRYDUMP'
+            property 'forge.logging.console.level', 'debug'
+            // Refmap remapping for dev runs (the refmap holds SRG names, dev runs on official names) is
+            // configured by the MixinGradle plugin itself — do not set mixin.env.* by hand here.
+            mods {
+                "${mod_id}" {
+                    source sourceSets.main
+                }
+            }
+        }
+
+        client {
+            workingDirectory project.file('run')
+        }
+
+        server {
+            workingDirectory project.file('run-server')
+            args '--nogui'
+        }
+    }
+}
+
+// ForgeGradle needs the Mixin annotation processor to generate the refmap that maps our official-named
+// mixin targets to the SRG names the game actually runs under in production.
+mixin {
+    add sourceSets.main, "${mod_id}.refmap.json"
+    config "${mod_id}.mixins.json"
+    config 'antidupe.mixins.json'
+}
+
+repositories {
+    // Add here additional repositories if required by some of the dependencies below.
+}
+
+dependencies {
+    minecraft "net.minecraftforge:forge:${minecraft_version}-${forge_version}"
+    // No extra mod dependencies — Sentinel is a standalone server-side anticheat.
+
+    // The Mixin annotation processor generates the refmap that maps our official-named mixin targets to the
+    // SRG names the game runs under in production. It must be declared explicitly: once any annotationProcessor
+    // entry exists, Gradle stops discovering processors on the compile classpath.
+    annotationProcessor 'org.spongepowered:mixin:0.8.5:processor'
+
+    // MixinExtras (@WrapOperation / @Local, used by the AntiDupe piston/tripwire/explosion patches).
+    // Unlike NeoForge, Forge 1.20.1 does NOT bundle it — its runtime library list is only
+    // org.spongepowered:mixin:0.8.5 — so it must be shipped jar-in-jar. The version range lets FML
+    // dedupe against any other installed mod that nests its own copy.
+    compileOnly annotationProcessor("io.github.llamalad7:mixinextras-common:${mixinextras_version}")
+    implementation(jarJar("io.github.llamalad7:mixinextras-forge:${mixinextras_version}")) {
+        jarJar.ranged(it, "[${mixinextras_version},)")
+    }
+}
+
+tasks.named('processResources', ProcessResources) {
+    var replaceProperties = [
+            minecraft_version      : minecraft_version,
+            minecraft_version_range: minecraft_version_range,
+            forge_version          : forge_version,
+            forge_version_range    : forge_version_range,
+            loader_version_range   : loader_version_range,
+            mod_id                 : mod_id,
+            mod_name               : mod_name,
+            mod_license            : mod_license,
+            mod_version            : mod_version,
+            mod_authors            : mod_authors,
+            mod_description        : mod_description
+    ]
+    inputs.properties replaceProperties
+
+    filesMatching(['META-INF/mods.toml', 'pack.mcmeta']) {
+        expand replaceProperties
+    }
+}
+
+// The shipped artifact is the jar-in-jar one (it nests MixinExtras); the plain jar becomes '-slim'.
+jarJar.enable()
+
+// Forge 1.20.1 FML cannot declare mixin configs in mods.toml (unlike NeoForge) — the Mixin platform agent
+// reads them from this manifest attribute instead. Dev runs get them from MixinGradle's --mixin.config args.
+var modManifest = [
+        'Specification-Title'   : mod_id,
+        'Specification-Vendor'  : mod_authors,
+        'Specification-Version' : '1',
+        'Implementation-Title'  : mod_name,
+        'Implementation-Version': mod_version,
+        'Implementation-Vendor' : mod_authors,
+        'MixinConfigs'          : "${mod_id}.mixins.json,antidupe.mixins.json"
+]
+
+tasks.named('jar', Jar) {
+    // Classes only, without the nested MixinExtras: an intermediate, not something to install. Kept out of
+    // build/libs so the only jar there is the one to ship.
+    archiveClassifier = 'slim'
+    destinationDirectory = layout.buildDirectory.dir('devlibs')
+    manifest { attributes(modManifest) }
+    finalizedBy 'reobfJar'
+}
+
+tasks.named('jarJar') {
+    // The shipped jar: [modname]-[mod version]-[mcversion]-[launcher].jar
+    archiveFileName = "${mod_id}-${mod_version}-${minecraft_version}-forge.jar"
+    manifest { attributes(modManifest) }
+    finalizedBy 'reobfJarJar'
+}
+
+reobf {
+    jarJar {}
+}
+
+// Fail the build rather than ship a jar whose mixins cannot apply.
+//
+// Everything this mod does lives in mixins, and in production they are reached through two pieces of
+// packaging that nothing else validates: the 'MixinConfigs' manifest attribute (Forge 1.20.1's only way to
+// discover a mixin config) and the refmap (production runs on SRG names, so without it every injection target
+// fails to resolve). Both are produced by machinery outside this file — the manifest by the blocks above, the
+// refmap by the Mixin annotation processor — and a jar missing either still builds, still installs, and still
+// loads. It simply does nothing, silently.
+//
+// That is not hypothetical: with Gradle's build cache on (see gradle.properties), a compileJava entry cached
+// from before the annotation processor was declared is replayed as UP-TO-DATE, the refmap is never generated,
+// and the packaged jar quietly loses every mixin. This task is what turns that into a build failure.
+tasks.register('verifyMixinPackaging') {
+    description = 'Assert the shipped jar can actually apply its mixins in production.'
+    dependsOn 'reobfJarJar'
+    var jarProvider = tasks.named('jarJar').flatMap { it.archiveFile }
+    inputs.file(jarProvider)
+    doLast {
+        var jarFile = jarProvider.get().asFile
+        var required = ["${mod_id}.refmap.json", "${mod_id}.mixins.json", 'antidupe.mixins.json', 'META-INF/mods.toml']
+        new java.util.zip.ZipFile(jarFile).withCloseable { zip ->
+            required.each { name ->
+                if (zip.getEntry(name) == null) {
+                    throw new GradleException("${jarFile.name} is missing '${name}' — its mixins would not apply. " +
+                            "If '${name}' is the refmap, the Mixin annotation processor did not run: " +
+                            "re-run with --rerun-tasks (a stale build-cache entry replays compileJava as UP-TO-DATE).")
+                }
+            }
+            // A refmap that exists but resolved nothing is the same failure with extra steps.
+            var refmap = zip.getInputStream(zip.getEntry("${mod_id}.refmap.json")).text
+            ['com/theproknightgamer/sentinel/mixin/', 'com/theproknightgamer/sentinel/antidupe/mixin/'].each { pkg ->
+                if (!refmap.contains(pkg)) {
+                    throw new GradleException("${mod_id}.refmap.json has no mappings for '${pkg}' — " +
+                            'those mixins would fail to resolve their targets in production.')
+                }
+            }
+            var configs = zip.getInputStream(zip.getEntry('META-INF/MANIFEST.MF')).text
+            if (!configs.contains('MixinConfigs:')) {
+                throw new GradleException("${jarFile.name} has no MixinConfigs manifest attribute — " +
+                        'Forge 1.20.1 has no other way to discover the mixin configs, so none would load.')
+            }
+        }
+        logger.lifecycle("verifyMixinPackaging: ${jarFile.name} carries both mixin configs, the refmap and the manifest attribute.")
+    }
+}
+
+tasks.named('build') {
+    dependsOn 'verifyMixinPackaging'
+}
+
+publishing {
+    publications {
+        register('mavenJava', MavenPublication) {
+            // The jarJar output, not `jar` — `jar` is the '-slim' classes-only artifact and does not
+            // carry the nested MixinExtras the AntiDupe mixins need.
+            artifact tasks.named('jarJar')
+        }
+    }
+    repositories {
+        maven {
+            url "file://${project.projectDir}/repo"
+        }
+    }
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+}
+
+// Never serve compileJava from the build cache.
+//
+// Its output includes the Mixin annotation processor's refmap, and the cache does not reproduce that
+// faithfully: an entry stored by a build whose processor did not run is replayed as a hit for a build whose
+// processor should have, and the refmap silently vanishes from the jar. Observed, not theorised — it is what
+// verifyMixinPackaging above was written to catch, and it recurred on the very next `clean build`.
+// Compiling ~4.5k lines takes a couple of seconds, so this costs nothing; the cache stays on for every other
+// task (see gradle.properties).
+tasks.named('compileJava', JavaCompile) {
+    outputs.cacheIf('the refmap the Mixin AP generates is not captured by the cache key') { false }
+}
+
+idea {
+    module {
+        downloadSources = true
+        downloadJavadoc = true
+    }
+}

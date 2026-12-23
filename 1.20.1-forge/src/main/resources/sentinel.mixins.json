@@ -1,0 +1,21 @@
+{
+  "required": true,
+  "package": "com.theproknightgamer.sentinel.mixin",
+  "compatibilityLevel": "JAVA_17",
+  "minVersion": "0.8",
+  "refmap": "sentinel.refmap.json",
+  "mixins": [
+    "EntityAccessor",
+    "LivingEntityInvoker",
+    "PlayerHeldItemAccessor",
+    "ExplosionMixin",
+    "ServerEntityMixin",
+    "ServerGamePacketListenerImplMixin",
+    "ServerPlayerFallMixin",
+    "ServerPlayerGameModeMixin"
+  ],
+  "client": [],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}

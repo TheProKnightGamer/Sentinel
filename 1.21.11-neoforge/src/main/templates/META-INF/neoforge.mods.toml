@@ -1,0 +1,40 @@
+# neoforge.mods.toml for Sentinel — a SERVER-SIDE-ONLY anticheat mod.
+# It is installed only on the server; vanilla/unmodded clients can connect.
+
+modLoader="javafml" #mandatory
+loaderVersion="${loader_version_range}" #mandatory
+license="${mod_license}"
+
+[[mods]] #mandatory
+modId="${mod_id}" #mandatory
+version="${mod_version}" #mandatory
+displayName="${mod_name}" #mandatory
+authors="${mod_authors}" #optional
+description='''${mod_description}'''
+# IGNORE_ALL_VERSION: this mod is not required on the client. The connection handshake
+# ignores its presence/version on either side, so vanilla clients can join a server
+# running Sentinel. (Sentinel is pure server-side: events, mixins and packet inspection.)
+displayTest="IGNORE_ALL_VERSION"
+
+# Declare the mixin configs so FML loads them (anticheat + merged AntiDupe patches).
+[[mixins]]
+config="${mod_id}.mixins.json"
+
+[[mixins]]
+config="antidupe.mixins.json"
+
+# Dependencies. side="SERVER" because the mod only ever runs on the server.
+[[dependencies.${mod_id}]] #optional
+    modId="neoforge" #mandatory
+    type="required" #mandatory
+    # (The oldest NeoForge it is used on, not the one it is built with: a server on that one still loads it.)
+    versionRange="[21.11.42,)" #mandatory
+    ordering="NONE"
+    side="SERVER"
+
+[[dependencies.${mod_id}]]
+    modId="minecraft"
+    type="required"
+    versionRange="${minecraft_version_range}"
+    ordering="NONE"
+    side="SERVER"

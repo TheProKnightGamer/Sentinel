@@ -1,0 +1,23 @@
+{
+  "required": true,
+  "package": "com.theproknightgamer.sentinel.mixin",
+  "compatibilityLevel": "JAVA_21",
+  "minVersion": "0.8",
+  "mixins": [
+    "EntityFallMixin",
+    "EntityFlagsAccessor",
+    "FireworkRocketEntityAccessor",
+    "LivingEntityInvoker",
+    "PlayerAttackMixin",
+    "PlayerHeldItemAccessor",
+    "ServerCommonPacketListenerImplMixin",
+    "ServerExplosionMixin",
+    "ServerGamePacketListenerImplMixin",
+    "ServerLevelMixin",
+    "ServerPlayerGameModeMixin"
+  ],
+  "client": [],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}
