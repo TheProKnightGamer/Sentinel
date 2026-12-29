@@ -648,6 +648,7 @@ class Physics:
         self.ground_at = None            # uneven ground instead of floor_y: fn(block z) -> height of its top
         self.ceiling_at = None           # low lintels over a flat floor: fn(block z) -> height of the underside, or None
         self.water_top = None            # the surface of the water the player is in
+        self.water_efficiency = 0.0      # water_movement_efficiency attribute (Depth Strider III: 1)
         self.slow_falling = False
         self.levitation = -1             # Levitation amplifier
         # Entity#getBlockSpeedFactor: fn(x, y, z) -> factor the horizontal velocity is multiplied by after each
@@ -735,7 +736,7 @@ class Physics:
         if abs(self.vx) < 0.003: self.vx = 0.0
         if abs(self.vy) < 0.003: self.vy = 0.0
         if abs(self.vz) < 0.003: self.vz = 0.0
-        if self.water_top is not None and self.y + 0.001 < self.water_top and not (self.on_ground and self.water_top - self.y <= 0.4):
+        if self.water_top is not None and self.y + 0.001 < self.water_top:
             self._swim(c, strafe * 0.98, fwd * 0.98)
             return
         if c.jump:                                    # gliding or not: the glide step comes after the jump
@@ -862,20 +863,29 @@ Physics.kept_down = 0        # how many jumps and pushes ended that way
 
 
 def _physics_swim(self, c: Controls, xxa: float, zza: float) -> None:
-    """LivingEntity#travelInWater in still water over a flat floor, without a sprint; jump held swims up (jumpInLiquid)."""
+    """LivingEntity#travelInWater in still water over a flat floor, without a sprint; jump held swims up (jumpInLiquid), or
+    jumps off the floor where the water is no deeper than 0.4 (getFluidJumpThreshold)."""
     self.sprinting = False
-    if c.jump:
+    if c.jump and self.on_ground and self.water_top - self.y <= 0.4:
+        if self.jump_delay == 0:
+            self.vy = max(self.jump_power(), self.vy)
+            self.jump_delay = 10
+    elif c.jump:
         self.vy += 0.04
     r = math.radians(self.yaw)
     s, co = math.sin(r), math.cos(r)
-    self.vx += (xxa * co - zza * s) * 0.02
-    self.vz += (zza * co + xxa * s) * 0.02
+    eff = self.water_efficiency * (1.0 if self.on_ground else 0.5)
+    push, drag = 0.02 + (self.movement_speed() - 0.02) * eff, 0.8 + (0.54600006 - 0.8) * eff
+    self.vx += (xxa * co - zza * s) * push
+    self.vz += (zza * co + xxa * s) * push
     my, ny = self.vy, self.y + self.vy
     if self.floor_y is not None and ny < self.floor_y:
         ny, self.vy = self.floor_y, 0.0
+    if self.ceil_y is not None and ny + 1.8 > self.ceil_y and my > 0:
+        ny, self.vy = self.ceil_y - 1.8, 0.0
     self.on_ground = ny == self.floor_y and my < 0
     self.x, self.y, self.z = self.x + self.vx, ny, self.z + self.vz
-    self.vx, self.vy, self.vz = self.vx * 0.8, self.vy * 0.8 - 0.005, self.vz * 0.8
+    self.vx, self.vy, self.vz = self.vx * drag, self.vy * 0.8 - 0.005, self.vz * drag
 
 
 Physics._swim = _physics_swim

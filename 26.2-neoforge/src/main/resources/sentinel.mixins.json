@@ -8,13 +8,15 @@
     "EntityFlagsAccessor",
     "FireworkRocketEntityAccessor",
     "LivingEntityInvoker",
+    "ModIdArgumentMixin",
     "PlayerAttackMixin",
     "PlayerHeldItemAccessor",
     "ServerCommonPacketListenerImplMixin",
     "ServerExplosionMixin",
     "ServerGamePacketListenerImplMixin",
     "ServerLevelMixin",
-    "ServerPlayerGameModeMixin"
+    "ServerPlayerGameModeMixin",
+    "SynchronizeRegistriesTaskMixin"
   ],
   "client": [],
   "injectors": {

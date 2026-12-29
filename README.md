@@ -87,12 +87,30 @@ Set globally (`general.globalMode`) and per check (`checks.<name>.mode`):
 
 | Mode | Effect once a check is at its threshold |
 |---|---|
-| `KICK` | Disconnects the player (the default). The player is told which check; the measurements go to the log and to staff. |
+| `KICK` | Disconnects the player (the default). Which check it was, and the measurements, go to the log and to staff; the player only sees `disguise.kickMessage`. |
 | `DELETE` | Cancels the offending action — a setback, a dropped hit, an undone block click — without kicking. |
 | `ALERT_ONLY` | Notifies staff and logs. Nothing is cancelled. |
 
 `general.sensitivity` scales every threshold (`CONSERVATIVE`, `BALANCED`, `AGGRESSIVE`). New servers should run a
 few days in `ALERT_ONLY` first, with `general.logDetections = true` if a report needs investigating.
+
+## Disguise
+
+Cheat clients try to name the anticheat of a server, to load the bypasses written for it. Sentinel hides behind another
+one (`disguise` config section; staff and the log see everything as it is):
+
+- **Pings** (1.21.11 and 26.2). Clients such as LiquidBounce recognise an anticheat by the first five ping ids it sends
+  them. Sentinel numbers its pings the way Grim, Vulcan, Matrix, Intave, Karhu, Verus or Polar does. `pings = "AUTO"` picks
+  one at random the first time the server starts and stays with it (`sentinel/disguise.txt`; `/sentinel status` shows it);
+  or name one yourself. Set `OFF` if another anticheat, or anything else that writes pings to the connection by itself, runs on
+  the server or on a proxy in front of it: the ids could then be the same, and players be reported for it.
+- **The mod's name.** NeoForge and Forge tell players which mods a server has: while they join, with `/neoforge mods` (`/forge
+  mods`), when `/config showfile` is completed, and on Forge 1.20.1 in the server list too. Sentinel is left out of all of
+  them (`hideFromPlayers`).
+- **Kicks** read like vanilla's `/kick`, "Kicked by an operator", unless you set a text of your own (`kickMessage`).
+
+This beats detection by a program that knows the usual anticheats. It does not beat a person who reads Sentinel's source and
+studies how the server corrects them, or who is told by your staff.
 
 ## Commands
 
@@ -100,7 +118,7 @@ few days in `ALERT_ONLY` first, with `general.logDetections = true` if a report 
 
 | Command | |
 |---|---|
-| `status` | Mode, checks enabled, players tracked, and whether Sentinel has logged internal errors |
+| `status` | Mode, checks enabled, players tracked, the ping disguise, and whether Sentinel has logged internal errors |
 | `mode <ALERT_ONLY\|KICK\|DELETE>` | Global mode |
 | `check <name> enable\|disable` · `check <name> mode <mode>` | Per-check switch and mode (`DEFAULT` follows the global mode) |
 | `alerts on\|off` | Staff chat alerts |
@@ -131,6 +149,7 @@ If that ever fails after an incremental build, run `./gradlew clean build --no-b
 `1.21.11-neoforge/tools/sentinel-bot/` is a protocol-level test harness: pure-Python bots that speak the 1.21.11
 protocol against a scratch NeoForge server with the built jar installed. `scenarios.py` is the regression suite —
 honest scenarios must produce **no detection at all**, and each cheat scenario must be caught by the check named.
+`disguise_test.py` looks at a server the way a cheat client does and checks that nothing says it is Sentinel.
 See [`1.21.11-neoforge/tools/sentinel-bot/README.md`](1.21.11-neoforge/tools/sentinel-bot/README.md).
 `26.2-neoforge/tools/sentinel-bot/` is the same harness for the 26.2 protocol, with scenarios for what is new there.
 

@@ -1,5 +1,7 @@
 package com.theproknightgamer.sentinel.mixin;
 
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import com.theproknightgamer.sentinel.data.PlayerData;
 import com.theproknightgamer.sentinel.data.PlayerDataRegistry;
 import com.theproknightgamer.sentinel.enforce.DropDecision;
@@ -88,6 +90,15 @@ public abstract class ServerGamePacketListenerImplMixin {
                 d.rebaseTo(this.lastGoodX, this.lastGoodY, this.lastGoodZ);
             }
         }
+    }
+
+    /** The player's own jump: what it adds to the server's velocity is no launch (see {@code SampleBridge}). */
+    @WrapOperation(method = "handleMovePlayer", at = @At(value = "INVOKE",
+            target = "Lnet/minecraft/server/level/ServerPlayer;jumpFromGround()V"))
+    private void sentinel$onOwnJump(ServerPlayer jumper, Operation<Void> original) {
+        Vec3 before = jumper.getDeltaMovement();
+        original.call(jumper);
+        SampleBridge.onOwnJump(jumper, before, jumper.getDeltaMovement());
     }
 
     /**

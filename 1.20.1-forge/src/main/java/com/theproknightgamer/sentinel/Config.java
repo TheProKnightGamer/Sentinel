@@ -43,6 +43,9 @@ public final class Config {
     private static final ForgeConfigSpec.IntValue ALERT_PERMISSION_LEVEL;
     private static final ForgeConfigSpec.BooleanValue ACTION_AT_THRESHOLD;
 
+    private static final ForgeConfigSpec.BooleanValue HIDE_FROM_PLAYERS;
+    private static final ForgeConfigSpec.ConfigValue<String> KICK_MESSAGE;
+
     private static final ForgeConfigSpec.BooleanValue BYPASS_OPS;
     private static final ForgeConfigSpec.IntValue OP_BYPASS_LEVEL;
     private static final ForgeConfigSpec.BooleanValue BYPASS_HOST;
@@ -93,6 +96,8 @@ public final class Config {
     private static volatile boolean cAlerts = true;
     private static volatile int cAlertPerm = 2;
     private static volatile boolean cActionAtThreshold = true;
+    private static volatile boolean cHideFromPlayers = true;
+    private static volatile String cKickMessage = "";
     private static volatile boolean cBypassOps = true;
     private static volatile int cOpLevel = 2;
     private static volatile boolean cBypassHost = true;
@@ -128,6 +133,16 @@ public final class Config {
                         "Turn off to restore the old behaviour (cancel from the very first detection).",
                         "Never applies to the Tier-1 firewall: malformed and flooding packets are always dropped on sight.")
                 .define("actionOnlyAtThreshold", true);
+        b.pop();
+
+        b.comment("What players can learn about the anticheat. A cheat client that knows which one a server runs picks the",
+                "bypasses written for it. Staff (who may use /sentinel) and the log see everything as it is.").push("disguise");
+        HIDE_FROM_PLAYERS = b.comment("Leave Sentinel out where the server names its mods to players: in the server list, while they",
+                        "join, in the mod list command and in the config file command.")
+                .define("hideFromPlayers", true);
+        KICK_MESSAGE = b.comment("What a kicked player is told. Empty: what vanilla's /kick says (\"Kicked by an operator\").",
+                        "{check} stands for the name of the check, which also tells a cheater what to change.")
+                .define("kickMessage", "");
         b.pop();
 
         b.comment("Players Sentinel never checks.").push("bypass");
@@ -289,6 +304,8 @@ public final class Config {
         cAlerts = ALERTS_ENABLED.get();
         cAlertPerm = ALERT_PERMISSION_LEVEL.get();
         cActionAtThreshold = ACTION_AT_THRESHOLD.get();
+        cHideFromPlayers = HIDE_FROM_PLAYERS.get();
+        cKickMessage = KICK_MESSAGE.get();
         cBypassOps = BYPASS_OPS.get();
         cOpLevel = OP_BYPASS_LEVEL.get();
         cBypassHost = BYPASS_HOST.get();
@@ -360,6 +377,8 @@ public final class Config {
     public static boolean alertsEnabled() { return cAlerts; }
     public static int alertPermissionLevel() { return cAlertPerm; }
     public static boolean actionOnlyAtThreshold() { return cActionAtThreshold; }
+    public static boolean hideFromPlayers() { return cHideFromPlayers; }
+    public static String kickMessage() { return cKickMessage; }
     public static boolean bypassOps() { return cBypassOps; }
     public static int opBypassLevel() { return cOpLevel; }
     public static boolean bypassHost() { return cBypassHost; }

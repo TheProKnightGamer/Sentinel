@@ -6,7 +6,7 @@ import com.theproknightgamer.sentinel.check.Category;
 import com.theproknightgamer.sentinel.data.CheckId;
 import com.theproknightgamer.sentinel.data.PlayerData;
 import com.theproknightgamer.sentinel.data.Records;
-import net.minecraft.network.chat.Component;
+import com.theproknightgamer.sentinel.disguise.Disguise;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerPlayer;
 
@@ -71,7 +71,7 @@ public final class Enforcer {
                 AlertManager.alert(player, id, detail, vl);
             }
             if (mode == Mode.KICK) {
-                kick(player, data, id);
+                kick(player, data, id, detail);
             }
         }
 
@@ -105,17 +105,20 @@ public final class Enforcer {
     }
 
     /**
-     * Disconnect the player, once. The player is told which check it was; the measurements behind it go to the log
-     * and to staff only — they are exactly what someone tuning a cheat against the check would want to read.
+     * Disconnect the player, once. Which check it was and the measurements behind it go to the log and to staff only —
+     * they are exactly what someone tuning a cheat against the check would want to read. What the player is told is the
+     * server's choice ({@link Disguise#kickText}).
      */
-    private static void kick(ServerPlayer player, PlayerData data, CheckId id) {
+    private static void kick(ServerPlayer player, PlayerData data, CheckId id, String detail) {
         MinecraftServer server = player.level().getServer();
         if (server == null) return;
         // An armed check fires on every packet until the connection is actually gone.
         if (!data.kicked.compareAndSet(false, true)) return;
+        // Whether or not alerts are on: the server's own line about it only repeats what the player was told.
+        LOGGER.info("[Sentinel] kicked {} for {}: {}", player.getName().getString(), id.key, detail);
         Runnable r = () -> {
             if (player.connection != null) {
-                player.connection.disconnect(Component.literal("[Sentinel] Kicked for unfair advantage (" + id.key + ")"));
+                player.connection.disconnect(Disguise.kickText(id.key));
             }
         };
         if (server.isSameThread()) r.run();

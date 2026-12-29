@@ -6,14 +6,18 @@ import com.theproknightgamer.sentinel.data.PlayerData;
 import com.theproknightgamer.sentinel.data.PlayerDataRegistry;
 import com.theproknightgamer.sentinel.enforce.DropDecision;
 import com.theproknightgamer.sentinel.enforce.Enforcer;
+import com.theproknightgamer.sentinel.lag.OwnPing;
 import com.theproknightgamer.sentinel.lag.TimerCheck;
-import com.theproknightgamer.sentinel.lag.Transactions;
 import com.theproknightgamer.sentinel.support.SampleBridge;
 import com.theproknightgamer.sentinel.util.GhostBlocks;
 import com.theproknightgamer.sentinel.util.Guard;
+import io.netty.channel.ChannelDuplexHandler;
 import io.netty.channel.ChannelHandlerContext;
-import io.netty.channel.ChannelInboundHandlerAdapter;
+import io.netty.channel.ChannelPromise;
 import net.minecraft.core.BlockPos;
+import net.minecraft.network.protocol.BundlePacket;
+import net.minecraft.network.protocol.Packet;
+import net.minecraft.network.protocol.common.ClientboundPingPacket;
 import net.minecraft.network.protocol.common.ServerboundPongPacket;
 import net.minecraft.network.protocol.game.ServerboundAcceptTeleportationPacket;
 import net.minecraft.network.protocol.game.ServerboundClientTickEndPacket;
@@ -32,8 +36,10 @@ import net.minecraft.server.level.ServerPlayer;
  * {@code dropped} flag) and, in DELETE mode, physically drops a bad packet by simply not forwarding it —
  * which also pre-empts vanilla's own disconnects (e.g. NaN movement). In KICK mode the disconnect is
  * marshalled to the server thread by the enforcer.
+ *
+ * <p>Of what goes out it only notes the pings, Sentinel's and other mods', in the order the client will get them.
  */
-public class FirewallHandler extends ChannelInboundHandlerAdapter {
+public class FirewallHandler extends ChannelDuplexHandler {
     public static final String NAME = "sentinel_firewall";
 
     /**
@@ -62,14 +68,42 @@ public class FirewallHandler extends ChannelInboundHandlerAdapter {
         if (forward) ctx.fireChannelRead(msg);
     }
 
+    @Override
+    public void write(ChannelHandlerContext ctx, Object msg, ChannelPromise promise) throws Exception {
+        try {
+            if (msg instanceof ClientboundPingPacket ping) {
+                onPing(ping);
+            } else if (msg instanceof BundlePacket<?> bundle) {
+                for (Packet<?> sub : bundle.subPackets()) {
+                    if (sub instanceof ClientboundPingPacket ping) onPing(ping);
+                }
+            }
+        } catch (Throwable t) {
+            Guard.report("outgoing ping", t);
+        }
+        ctx.write(msg, promise);
+    }
+
+    private void onPing(ClientboundPingPacket ping) {
+        PlayerData data = PlayerDataRegistry.get(player.getUUID());
+        if (data == null) return;
+        if (ping instanceof OwnPing own) data.tx.ownPing(own.seq);
+        else data.tx.foreignPing(ping.getId());
+    }
+
     /** @return whether the packet goes on to vanilla */
     private boolean inspect(Object msg) {
         ServerPlayer player = this.player;
+        PlayerData heard = PlayerDataRegistry.get(player.getUUID());
+        if (heard != null) {
+            heard.heardNanos = System.nanoTime();
+            heard.heardSeq = heard.tx.sentSeq();
+        }
         // Lag compensation first: it must see every packet, in order, whatever the firewall decides.
-        if (msg instanceof ServerboundPongPacket pong && Transactions.isOurs(pong.getId())) {
+        if (msg instanceof ServerboundPongPacket pong) {
             PlayerData data = PlayerDataRegistry.get(player.getUUID());
-            if (data != null) SampleBridge.onPongNetty(player, data, pong.getId());
-            return false; // vanilla ignores pongs, and no other listener should see Sentinel's
+            // Vanilla ignores pongs, and no other listener should see Sentinel's.
+            if (data != null && SampleBridge.onPongNetty(player, data, pong.getId())) return false;
         }
         if (Config.enabled()) {
             PlayerData data = PlayerDataRegistry.get(player.getUUID());

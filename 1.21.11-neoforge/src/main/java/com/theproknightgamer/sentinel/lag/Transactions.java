@@ -1,5 +1,11 @@
 package com.theproknightgamer.sentinel.lag;
 
+import com.theproknightgamer.sentinel.disguise.PingPattern;
+
+import java.util.ArrayDeque;
+import java.util.Iterator;
+import java.util.concurrent.ThreadLocalRandom;
+
 /**
  * The transaction clock: the foundation of Sentinel's lag compensation.
  *
@@ -18,23 +24,23 @@ package com.theproknightgamer.sentinel.lag;
  * after the client received it, grace windows close one real round trip after the event that opened them, and
  * Timer's clock is bounded from below by what the client has provably seen.
  *
- * <p>Threading: the ping bookkeeping ({@link #nextPing}) is written on the server thread; pongs are read on the
+ * <p>Threading: the ping bookkeeping ({@link #nextPing}) is written on the server thread; pings go out and pongs are read on the
  * Netty thread in arrival order ({@link #resolveNetty}, {@link #nettyAck}), and replayed onto the server thread
  * through the same queue game packets use, so {@link #ack} observes them in stream order relative to moves.
+ *
+ * <p>The ids of the pings look like another anticheat's ({@link PingPattern}), so nothing in an id says that it is
+ * Sentinel's: a pong is told from one for another mod's ping by its place in the stream ({@link #foreignPing}).
  */
 public final class Transactions {
-    /** Top 16 bits of every ping id Sentinel sends, so a pong for a ping some other mod sent is never ours. */
-    public static final int ID_TAG = 0x5E710000;
-    private static final int ID_TAG_MASK = 0xFFFF0000;
-    private static final int SEQ_BITS_MASK = 0xFFFF;
-    private static final long SEQ_SPAN = 0x10000L;
-
     /** Ring of per-ping send records, ~200 s at 20 TPS — far longer than the transaction timeout allows. */
     private static final int RING = 4096;
     private static final int RING_MASK = RING - 1;
 
     private final long[] sentTick = new long[RING];
     private final long[] sentNanos = new long[RING];
+    private final int[] sentId = new int[RING];
+    private final PingPattern pattern;
+    private final int key = ThreadLocalRandom.current().nextInt(Integer.MAX_VALUE);
     /** Latest sequence sent. Published after its ring slot is written, so a Netty reader that sees it sees the slot. */
     private volatile long sentSeq = -1L;
 
@@ -51,14 +57,24 @@ public final class Transactions {
     private volatile long srttNanos = -1L;
     private long lastTimeoutFlagNanos;
 
-    public static boolean isOurs(int id) {
-        return (id & ID_TAG_MASK) == ID_TAG;
+    /** Pings of other mods the client has yet to answer, oldest first. Netty thread. */
+    private final ArrayDeque<Foreign> foreign = new ArrayDeque<>();
+    /** The last of Sentinel's pings to go out on the wire. Netty thread. */
+    private long writtenSeq = -1L;
+    private static final int MAX_FOREIGN = 1024;
+
+    /** Another mod's ping, and the last of Sentinel's that went out before it. */
+    private record Foreign(int id, long after) {}
+
+    public Transactions(PingPattern pattern) {
+        this.pattern = pattern;
     }
 
     /**
      * Should a ping go out now? One per server tick normally; under {@code /tick sprint} the server runs thousands
      * of ticks a second, and a ping per tick would flood the client and overrun the ring — so pings are spaced at
-     * least 40 ms apart in real time. Skipping one only makes the acknowledged tick coarser, never wrong.
+     * least 40 ms apart in real time. Skipping one only makes the acknowledged tick coarser, never wrong (what may have
+     * arrived since is then more than one tick of packets: {@link #pingAfter}).
      */
     public boolean pingDue(long nanos) {
         return lastPingNanos == 0L || nanos - lastPingNanos >= 40_000_000L;
@@ -71,21 +87,64 @@ public final class Transactions {
         int slot = (int) (seq & RING_MASK);
         sentTick[slot] = tick;
         sentNanos[slot] = nanos;
+        int id = pattern.id(seq, key);
+        sentId[slot] = id;
         sentSeq = seq;
-        return ID_TAG | (int) (seq & SEQ_BITS_MASK);
+        return id;
     }
 
+    /** Netty thread: this ping of Sentinel's is going out. */
+    public void ownPing(long seq) {
+        writtenSeq = seq;
+    }
+
+    /** Netty thread: a ping of another mod is going out. */
+    public void foreignPing(int id) {
+        if (foreign.size() >= MAX_FOREIGN) foreign.pollFirst();
+        foreign.addLast(new Foreign(id, writtenSeq));
+    }
+
+    /** What {@link #resolveNetty} says of a pong for another mod's ping, and of one that answers no open ping. */
+    public static final long FOREIGN = -1L, UNASKED = -2L;
+
     /**
-     * Netty thread: map a pong's 16-bit id back to the full sequence number, relative to the next one expected.
-     * Returns -1 for an id that matches nothing outstanding (a duplicate, a replay, or a fabricated pong).
+     * Netty thread: the sequence of the ping a pong with this id answers, or {@link #FOREIGN} or {@link #UNASKED}.
+     *
+     * <p>Another mod may use the same ids. The client answers in the order it was asked, so of two unanswered pings
+     * with one id the pong is for the older.
      */
     public long resolveNetty(int id) {
         long expected = nettyAckedSeq + 1;
         long sent = sentSeq;
-        long seq = (expected & ~(long) SEQ_BITS_MASK) | (id & SEQ_BITS_MASK);
-        if (seq < expected) seq += SEQ_SPAN;
-        if (seq > sent || sent - seq >= RING) return -1L;
-        return seq;
+        boolean next = expected <= sent && sent - expected < RING && sentId[(int) (expected & RING_MASK)] == id;
+        if (answersForeign(id, next ? expected : Long.MAX_VALUE)) return FOREIGN;
+        if (next) return expected;
+        for (long seq = Math.max(expected + 1, sent - RING + 1); seq <= sent; seq++) {
+            if (sentId[(int) (seq & RING_MASK)] == id) return seq;
+        }
+        return UNASKED;
+    }
+
+    /**
+     * Netty thread: is this the id of the ping that goes out next? Most patterns count, so a client can guess it, and one that
+     * keeps answering ahead looks as if it had no latency.
+     */
+    public boolean aheadOfItsPing(int id) {
+        long sent = sentSeq;
+        return sent >= 0 && id == pattern.id(sent + 1, key);
+    }
+
+    /** Takes the oldest ping of another mod with this id that went out before Sentinel's {@code seq}, if there is one. */
+    private boolean answersForeign(int id, long seq) {
+        for (Iterator<Foreign> it = foreign.iterator(); it.hasNext(); ) {
+            Foreign f = it.next();
+            if (f.after >= seq) return false;
+            if (f.id == id) {
+                it.remove();
+                return true;
+            }
+        }
+        return false;
     }
 
     /** Netty thread: the next sequence an honest, in-order client must answer. */
@@ -94,7 +153,10 @@ public final class Transactions {
     }
 
     public void nettyAck(long seq) {
-        if (seq > nettyAckedSeq) nettyAckedSeq = seq;
+        if (seq <= nettyAckedSeq) return;
+        nettyAckedSeq = seq;
+        // Whatever another mod asked before that has had its answer, or never will.
+        while (!foreign.isEmpty() && foreign.peekFirst().after < seq) foreign.pollFirst();
     }
 
     /** Send time of a sequence still inside the ring (any thread, after it was published). */
@@ -166,6 +228,16 @@ public final class Transactions {
         return rtt < 0 ? Long.MIN_VALUE : tickAt(nowNanos - (rtt + marginMillis) * 1_000_000L);
     }
 
+    /** The same as of when ping {@code seq} was sent. */
+    public long viewFloorTickAt(long seq, long marginMillis) {
+        return seq < 0 || sentSeq - seq >= RING ? Long.MIN_VALUE : viewFloorTick(sentNanos[(int) (seq & RING_MASK)], marginMillis);
+    }
+
+    /** The server tick ping {@code seq} was sent in, or {@link Long#MIN_VALUE} if that is not known (any more). */
+    public long tickOf(long seq) {
+        return seq < 0 || sentSeq - seq >= RING ? Long.MIN_VALUE : sentTick[(int) (seq & RING_MASK)];
+    }
+
     /**
      * Is {@code event} more than {@code ticks} ago, by the server's ticks and by the clock? After a stall the server makes up
      * for it with quick ticks, a dozen in the time of a few: that is no longer for the client, which may not have heard of
@@ -175,6 +247,20 @@ public final class Transactions {
         if (tick - event <= ticks) return false;
         long then = tickAt(System.nanoTime() - ticks * 50_000_000L);
         return then == Long.MIN_VALUE || event <= then;
+    }
+
+    /**
+     * The tick of the first ping sent after {@code tick}, or {@link Long#MAX_VALUE}: a client that has seen that tick, but not that ping,
+     * may have anything that was sent before it. Mostly that is one tick more; the quick ticks after a stall go by without a ping.
+     */
+    public long pingAfter(long tick) {
+        long sent = sentSeq, after = Long.MAX_VALUE;
+        for (long seq = sent; seq >= 0 && sent - seq < RING; seq--) {
+            long at = sentTick[(int) (seq & RING_MASK)];
+            if (at <= tick) break;
+            after = at;
+        }
+        return after;
     }
 
     /** The server tick of the newest ping sent by {@code cutoff}, or {@link Long#MIN_VALUE}. */

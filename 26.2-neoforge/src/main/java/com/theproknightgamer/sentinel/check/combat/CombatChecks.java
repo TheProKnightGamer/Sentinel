@@ -228,7 +228,7 @@ public final class CombatChecks {
     private static long[] window(PlayerData d, Entity target, long tick) {
         long acked = d.viewTick();
         if (acked == Long.MIN_VALUE) return new long[] {tick - 20, tick};
-        return new long[] {EntityHistory.windowStart(target, d.viewClientTicksAgo(3)), EntityHistory.windowEnd(acked, tick)};
+        return new long[] {EntityHistory.windowStart(target, d.viewClientTicksAgo(3)), EntityHistory.windowEnd(d.tx, acked, tick)};
     }
 
     /** The smallest eye-to-box distance over every position the client may have been seeing the target at; NaN if

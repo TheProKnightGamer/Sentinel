@@ -1,5 +1,6 @@
 package com.theproknightgamer.sentinel.data;
 
+import com.theproknightgamer.sentinel.disguise.Disguise;
 import com.theproknightgamer.sentinel.lag.AckGrace;
 import com.theproknightgamer.sentinel.lag.ClientState;
 import com.theproknightgamer.sentinel.lag.TimerCheck;
@@ -52,7 +53,7 @@ public final class PlayerData {
 
     // ---- Lag compensation ----
     /** Ping/pong transaction clock: what the client has provably seen. */
-    public final Transactions tx = new Transactions();
+    public final Transactions tx = new Transactions(Disguise.pings());
     /** Netty-side Timer clock. */
     public final TimerCheck.State timer = new TimerCheck.State();
     /** Server→client updates the client may not have applied yet. */
@@ -73,12 +74,20 @@ public final class PlayerData {
     public double lastDeltaY;
     /** How far the last two moves fell, and the horizontal size of the move before the last: what a bounce returns. */
     public double fall1, fall2;
+    /** Who last shoved this player on in a glide, when, and which way. */
+    public int shovedBy = -1;
+    public long shovedTick = Long.MIN_VALUE / 2;
+    public double shovedX, shovedZ;
+    /** How fast a push may have sent the player down in the last move. The floor cuts that move short, but a bounce returns all of it. */
+    public double pushedDown;
     /** The last vertical motion as far as gravity and pushes explain it, from the last time it was known. */
     public double earnedDy;
     public double horizBefore;
     /** The last geyser the player was in: the rise it can give ({@code Geyser}), and the client tick. */
     public double geyserLaunch;
     public long geyserTick = Long.MIN_VALUE;
+    /** Client tick of the last rise that powder snow, gone here already, had made higher. */
+    public long snowLiftTick = Long.MIN_VALUE;
     public int airTicks;
     /** Consecutive critical hits landed out of a tiny hop (the Criticals fake-fall signal). */
     public int critHopStreak;
@@ -121,6 +130,8 @@ public final class PlayerData {
     public double embeddedX = Double.NaN, embeddedZ = Double.NaN;
     /** Where the last move started (its box), or null: the blocks it passed through act on the move after it. */
     public net.minecraft.world.phys.AABB lastStartBox;
+    /** A web, a bush or powder snow may have held the last move: then none of its speed goes on. */
+    public boolean lastHeld;
     /** Server tick the item use began whose slowdown one move was allowed to miss (see MovementChecks). */
     public long itemSlowMissedUse = Long.MIN_VALUE;
     /** Client tick at which the player was last in a fluid / on a climbable / in a block that overrides gravity.
@@ -135,6 +146,8 @@ public final class PlayerData {
      *  and the next together; it then has the player standing for the whole swim. */
     public boolean maySwim;
     public long maySwimTick = Long.MIN_VALUE;
+    /** The last client tick in which it may have been in a glide that it began itself, whatever the server made of that. */
+    public long ownGlideTick = Long.MIN_VALUE;
     /** Were the eyes under water at the end of the client tick before? */
     public boolean eyesWereUnder;
     /** A sprint-knockback hit on another player was processed since the last move: the client slowed to 0.6x. */
@@ -157,6 +170,10 @@ public final class PlayerData {
     public boolean sprintDesync;
     /** Last judged move's horizontal displacement, as a vector (for an explosion's added velocity). */
     public double lastDx, lastDz;
+    /** The last move itself, if {@code lastDx, lastDz} is the speed of someone whom an edge may have held back from more; else NaN. */
+    public double heldBackDx = Double.NaN, heldBackDz = Double.NaN;
+    /** That speed is a push's, which an edge has kept a sneaker from going anywhere by: it wears off while they stand there. */
+    public boolean pushHeldBack;
     /** Drag the client applied at the end of the last judged tick (its friction × 0.91, fluid drag...). The velocity
      *  entering this tick is the last displacement times <em>that</em> tick's drag, not this one's. NaN = unknown. */
     public double lastDrag = Double.NaN;
@@ -186,6 +203,8 @@ public final class PlayerData {
     public long ackSeqAtLastPosition = -1;
     /** Acknowledged server tick as of each of the last 16 client tick-ends (reach rewind is measured in client ticks). */
     public final long[] ackAtClientTick = new long[16];
+    /** See {@link #viewLastTick}. */
+    public long viewAtTickEnd = Long.MIN_VALUE;
     /** Server tick at which the last teleport was sent to the client (withheld-accept check). */
     public long lastTeleportSentTick = Long.MIN_VALUE;
     /** When the player last joined or teleported: a chunk they have not been sent may be missing only right after. */
@@ -213,6 +232,12 @@ public final class PlayerData {
      * the grace moves happened to cover.
      */
     public double graceCarry = 0.0;
+    /** What pushes that arrived during those moves can have added to it, along the ground. */
+    public double gracePush;
+    /** The most speed the last teleport can have left the client with. */
+    private double leftWith;
+    /** The same along the ground, and upwards. */
+    private double leftFlat, leftUp;
     /** The teleport a withheld accept was last reported for. */
     public long lastWithheldAcceptTick = Long.MIN_VALUE;
     /** Last time the ack lag was reported (rate limit). */
@@ -221,6 +246,13 @@ public final class PlayerData {
     public int silentAirTicks;
     /** A position packet arrived during the current client tick. */
     public boolean movedThisTick;
+    /** The server has put the player into a level (a join, a respawn, another dimension), and no move from there has been seen. */
+    public boolean arrived = true;
+    /** The client was sent to a level and has not said, or shown by a move, that it has loaded it (see {@link #loading(long)}). */
+    public boolean loading = true;
+    private long loadingSince = Long.MIN_VALUE;
+    /** A client gives up waiting for its level after 30 seconds; and a round trip. */
+    private static final int LOADING_TICKS = 660;
     public long lastMoveNanos;
     public long lastBypassTick = Long.MIN_VALUE;
 
@@ -286,6 +318,10 @@ public final class PlayerData {
     public double kbMoved;            // displacement actually covered along kbDir during the window
     public double kbLeast;            // the least displacement a legitimate player could have covered
     public double kbInitial;          // the launch speed along kbDir, for the report
+    /** What may have been taken off that push so far, less the drag since; NaN if it is not known what the whole of it was. */
+    public double kbShed;
+    /** The followed push along each axis by itself, had the player done nothing against it; and what they may have done, along either. */
+    public double kbRestX, kbRestZ, kbGiven;
 
     // Vehicle movement scratch (server thread only) — fed by the move-vehicle packet, not the player one.
     /** Previous vehicle-move packet's vertical delta, the baseline for the vehicle gravity model. */
@@ -322,6 +358,10 @@ public final class PlayerData {
     /** Client tick at which the current dig was started (for FastBreak), and the block. */
     public long digStartClientTick = Long.MIN_VALUE;
     public long digStartPos = Long.MIN_VALUE;
+    /** What the client can have known of the world when it began that dig, as a tick. */
+    public long digStartView = Long.MIN_VALUE;
+    /** The same without what only a lag spike excuses. */
+    public long digStartKnown = Long.MIN_VALUE;
     /** Best real per-tick destroy progress of that dig so far: at its start and at each client tick since. */
     /** Progress the client's dig may have on top of that, from the last tool's Efficiency (see WorldChecks#staleSpeed). */
     public float digStale;
@@ -398,12 +438,22 @@ public final class PlayerData {
     public double preTeleportX, preTeleportY, preTeleportZ;
     /** The velocity it had then, as far as physics explains it: a client that falls goes on falling until the teleport reaches it. */
     public double preTeleportDx, preTeleportDy, preTeleportDz;
+    /** Had it just been hit or blown along? It flies on by that then. */
+    public boolean preTeleportPushed;
+    /** The client tick in which it last took a push worth the name. */
+    public long pushedAt = Long.MIN_VALUE;
+    private static final int PUSHED_TICKS = 10;
     /**
      * A teleport leaves the client's onGround as it is, and the move that answers it says "not on the ground" whatever that
      * is: the tick after it walks, steps up and jumps on the ground the client had before. 0 = none, as far as it says;
-     * 1 = it says so (in moves nobody looks at while the teleport is on its way); 2 = so does its last judged move.
+     * 1 = it says so (in moves the server ignores while the teleport is on its way); 2 = there was a floor as well, in the last move
+     * that was judged or where it can have come down since.
      */
     public byte groundHeld;
+    /** That is a floor it came down on in moves that were ignored; and the client has gone on from one like it, and stood on nothing since. */
+    public boolean heldLent, floorLent;
+    /** The client tick of the last move that was read as one off slime by a hair. */
+    public long slimeAirTick = -2;
     /** The next move is the answer to a teleport. */
     public boolean teleportReply;
     /** The last one was, and the ground after it is only what the client said (1). */
@@ -443,14 +493,21 @@ public final class PlayerData {
     public int bounceNear;
     /** Leaky bucket of glide ticks that left vanilla's glide physics (filled by 2, drained by 1). */
     public int glideViol;
+    /** How far aside of every glide the last tick was that no glide explained, and the client tick that was. */
+    public double glideOver = Double.MAX_VALUE;
+    public long glideOverTick = Long.MIN_VALUE;
     /** The last move ended on support without trying to go down: vanilla's onGround after it may be false. */
     public boolean lastGroundMaybeAir;
     /** The last move's way down met support where it began, which is where vanilla looks: not somewhere along or inside a wall. */
     public boolean lastLanded;
+    /** Its way down was one that gravity or a push explains, not a drop to the floor from anywhere above it. */
+    public boolean lastFellTrue;
     /** The last move went over a corner at the height of its top; it rose until the head met something. */
     public boolean lastSteppedOver, lastHeadHit;
     /** The heights of the bodies that made the last move and the one before, and whether the client said that it ended on the ground. */
     public double lastHeight, heightBefore;
+    /** Was the sneak key down at the end of the client's last tick? */
+    public boolean shiftAtTickEnd;
     public boolean lastClaim;
     /** The last move was a tick of a glide, and what it hands on is a glide's (it may have been one on foot, see lastDragAlt). */
     public boolean lastGlided;
@@ -594,6 +651,12 @@ public final class PlayerData {
         return (glideStates() & WALKS) != 0;
     }
 
+    /** Did the client begin a glide by itself, and may not have heard yet that it is over (or was refused)? */
+    public boolean mayGlideOn(long tick) {
+        return glideOwn && glideOwnSeq != Long.MIN_VALUE / 2 && (glideStates() & GLIDES) != 0
+                && glideGrace.unseen(tx, tick, com.theproknightgamer.sentinel.Config.graceGlide(), com.theproknightgamer.sentinel.Config.graceCap());
+    }
+
     /** Did the client stop gliding on its own (it touched a climbable), whatever the server's flag says, and has nothing started it again? */
     public boolean glideSelfStopped() {
         return !glideOwn && (glideStates() & GLIDES) == 0;
@@ -604,12 +667,17 @@ public final class PlayerData {
     private static final int REFUSED = 8;
     private final long[] refusedPos = new long[REFUSED];
     private final long[] refusedTick = new long[REFUSED];
+    /** The tick in which the client was heard of again, if it fell silent before it can have seen the refusal (see {@link #noteHeard}). */
+    private final long[] refusedHeldTo = new long[REFUSED];
     private final int[] refusedDepth = new int[REFUSED];
     private final boolean[] refusedFloor = new boolean[REFUSED];
+    /** The player's own body was in the way as well: no client shows a block there, so it is no ceiling. */
+    private final boolean[] refusedInside = new boolean[REFUSED];
     private int refusedHead;
 
     {
         java.util.Arrays.fill(refusedTick, Long.MIN_VALUE);
+        java.util.Arrays.fill(refusedHeldTo, Long.MIN_VALUE);
     }
 
     /**
@@ -622,14 +690,81 @@ public final class PlayerData {
         refusedPos[refusedHead] = pos;
         refusedDepth[refusedHead] = depth;
         refusedFloor[refusedHead] = floor;
+        refusedInside[refusedHead] = false;
         refusedTick[refusedHead] = tick;
+        refusedHeldTo[refusedHead] = Long.MIN_VALUE;
+        refusedBounce[refusedHead] = 0.0;
+        refusedFriction[refusedHead] = 0.0;
+        refusedSolid[refusedHead] = false;
         refusedHead = (refusedHead + 1) % REFUSED;
     }
 
+    /** The one just noted was where the player's own body is. */
+    public void noteRefusedInside() {
+        refusedInside[(refusedHead + REFUSED - 1) % REFUSED] = true;
+    }
+
+    /** The block of each refusal fills its cell: who is in it gets pushed out ({@code LocalPlayer#moveTowardsClosestSpace}). */
+    private final boolean[] refusedSolid = new boolean[REFUSED];
+
+    public void noteRefusedSolid(boolean solid) {
+        refusedSolid[(refusedHead + REFUSED - 1) % REFUSED] = solid;
+    }
+
+    /** Did the client show such a block in {@code area} at the end of its last tick? */
+    public boolean refusedSolid(net.minecraft.world.phys.AABB area) {
+        long view = viewLastTick();
+        for (int i = 0; i < REFUSED; i++) {
+            if (refusedSolid[i] && refusalUnseen(i, view)
+                    && area.intersects(new net.minecraft.world.phys.AABB(net.minecraft.core.BlockPos.of(refusedPos[i])))) return true;
+        }
+        return false;
+    }
+
+    /** What the block of each refusal hands back of a fall (slime, beds). */
+    private final double[] refusedBounce = new double[REFUSED];
+
+    /** The friction of the block of each refusal. */
+    private final double[] refusedFriction = new double[REFUSED];
+
+    public void noteRefusedKind(double restitution, double friction) {
+        int i = (refusedHead + REFUSED - 1) % REFUSED;
+        refusedBounce[i] = restitution;
+        refusedFriction[i] = friction;
+    }
+
+    /** The friction of a refused block that the client still showed under these feet at the end of its last tick, or 0. */
+    public double refusedFriction(net.minecraft.world.phys.AABB sole) {
+        double most = 0.0;
+        long view = viewLastTick();
+        for (int i = 0; i < REFUSED; i++) {
+            if (refusedFriction[i] > most && refusedFloor[i] && refusalUnseen(i, view)
+                    && sole.intersects(new net.minecraft.world.phys.AABB(net.minecraft.core.BlockPos.of(refusedPos[i])))) most = refusedFriction[i];
+        }
+        return most;
+    }
+
+    /** The most that a refused block under these feet hands back, if the client still showed it at the end of its last tick. */
+    public double refusedBounce(net.minecraft.world.phys.AABB under) {
+        double most = 0.0;
+        long view = viewLastTick();
+        for (int i = 0; i < REFUSED; i++) {
+            if (refusedBounce[i] > most && refusedFloor[i] && refusalUnseen(i, view)
+                    && under.intersects(new net.minecraft.world.phys.AABB(net.minecraft.core.BlockPos.of(refusedPos[i])))) most = refusedBounce[i];
+        }
+        return most;
+    }
+
     private boolean refusalUnseen(int i) {
+        return refusalUnseen(i, viewTick());
+    }
+
+    private boolean refusalUnseen(int i, long view) {
         if (refusedTick[i] == Long.MIN_VALUE) return false;
-        long view = viewTick();
-        return view == Long.MIN_VALUE || view < refusedTick[i] + 1;
+        if (view == Long.MIN_VALUE || view < refusedTick[i] + 1) return true;
+        // The floor under a view goes by the clock. What was sent into a lag spike got there at the end of it: that is when it starts.
+        noteHeard();
+        return view < refusedHeldTo[i] && ackClientTicksAgo(0) < refusedTick[i] + 1;
     }
 
     /** Does the client still show a block in {@code pos} that the server refused because someone stood there? */
@@ -644,6 +779,39 @@ public final class PlayerData {
             if (refusedPos[i] == pos && refusalUnseen(i) && (least < 0 || refusedDepth[i] < least)) least = refusedDepth[i];
         }
         return least;
+    }
+
+    /** Does the client still show such a block that {@code test} says yes to? */
+    public boolean anyRefused(java.util.function.Predicate<net.minecraft.world.phys.AABB> test) {
+        return anyRefused(viewTick(), test);
+    }
+
+    /** Did it at the end of its last tick? (The refusal and the pings after it can all come in between two of its ticks.) */
+    public boolean anyRefusedLastTick(java.util.function.Predicate<net.minecraft.world.phys.AABB> test) {
+        return anyRefused(viewLastTick(), test);
+    }
+
+    private boolean anyRefused(long view, java.util.function.Predicate<net.minecraft.world.phys.AABB> test) {
+        for (int i = 0; i < REFUSED; i++) {
+            if (refusalUnseen(i, view) && test.test(new net.minecraft.world.phys.AABB(net.minecraft.core.BlockPos.of(refusedPos[i])))) return true;
+        }
+        return false;
+    }
+
+    /** The same, of those it may have over its head. */
+    public boolean anyRefusedCeiling(java.util.function.Predicate<net.minecraft.world.phys.AABB> test) {
+        for (int i = 0; i < REFUSED; i++) {
+            if (!refusedInside[i] && refusalUnseen(i) && test.test(new net.minecraft.world.phys.AABB(net.minecraft.core.BlockPos.of(refusedPos[i])))) return true;
+        }
+        return false;
+    }
+
+    /** The same, of those it may stand on. */
+    public boolean anyRefusedFloor(java.util.function.Predicate<net.minecraft.world.phys.AABB> test) {
+        for (int i = 0; i < REFUSED; i++) {
+            if (refusedFloor[i] && refusalUnseen(i) && test.test(new net.minecraft.world.phys.AABB(net.minecraft.core.BlockPos.of(refusedPos[i])))) return true;
+        }
+        return false;
     }
 
     /** Is it one the client may stand on? */
@@ -661,12 +829,14 @@ public final class PlayerData {
     public boolean onRefusedBlock(net.minecraft.world.phys.AABB box, boolean floor) {
         for (int i = 0; i < REFUSED; i++) {
             if (refusedFloor[i] != floor || !refusalUnseen(i)) continue;
-            int bx = net.minecraft.core.BlockPos.getX(refusedPos[i]), by = net.minecraft.core.BlockPos.getY(refusedPos[i]);
-            int bz = net.minecraft.core.BlockPos.getZ(refusedPos[i]);
-            if (Math.abs(box.minY - (by + 1.0)) < 0.03 && box.maxX > bx && box.minX < bx + 1.0
-                    && box.maxZ > bz && box.minZ < bz + 1.0) return true;
+            if (onTopOf(box, refusedPos[i])) return true;
         }
         return false;
+    }
+
+    private static boolean onTopOf(net.minecraft.world.phys.AABB box, long pos) {
+        int bx = net.minecraft.core.BlockPos.getX(pos), by = net.minecraft.core.BlockPos.getY(pos), bz = net.minecraft.core.BlockPos.getZ(pos);
+        return Math.abs(box.minY - (by + 1.0)) < 0.03 && box.maxX > bx && box.minX < bx + 1.0 && box.maxZ > bz && box.minZ < bz + 1.0;
     }
 
     public void recordPrediction(long pos, long tick) {
@@ -720,6 +890,14 @@ public final class PlayerData {
         return Math.max(acked, tx.viewFloorTick(System.nanoTime(), VIEW_MARGIN_MILLIS));
     }
 
+    /**
+     * {@link #viewTick} as it was at the end of the client's last tick, for what acted on it there. A connection that catches up has
+     * a shorter round trip at once, and a floor that goes by it: that says nothing about the tick before.
+     */
+    public long viewLastTick() {
+        return Math.min(viewAtTickEnd, viewTick());
+    }
+
     /** {@link #ackClientTicksAgo} for a view: under the same floor, less those client ticks. */
     public long viewClientTicksAgo(int ticks) {
         long v = ackClientTicksAgo(ticks);
@@ -739,6 +917,24 @@ public final class PlayerData {
     }
 
     /**
+     * Is the client still loading the level it was sent to? Its player does not tick until then ({@code LocalPlayer#tick}): it moves
+     * by nothing, though it answers teleports and pings, ends its ticks and adds up the pushes that come. The server only knows this
+     * of the first three seconds after a join or a respawn, and of no other change of dimension.
+     */
+    public boolean loading(long tick) {
+        if (!loading) return false;
+        if (loadingSince == Long.MIN_VALUE || loadingSince > tick) loadingSince = tick;
+        loading = tick - loadingSince <= LOADING_TICKS;
+        return loading;
+    }
+
+    /** It is sent to a level now. */
+    public void startLoading(long tick) {
+        loading = true;
+        loadingSince = tick;
+    }
+
+    /**
      * Drop the movement baseline so the next move re-seeds it instead of measuring a delta across a
      * discontinuity. Called after any legitimate position jump (server teleport, portal, respawn, mount) so the
      * correction itself can't be read as a speed/fly/blink violation.
@@ -748,6 +944,7 @@ public final class PlayerData {
         lastDeltaY = 0.0;
         earnedDy = 0.0;
         lastDrag = Double.NaN;
+        pushHeldBack = false;
         speedExcessBudget = 0.0;
         possiblySlowed = false;
         resetAirState();
@@ -758,6 +955,7 @@ public final class PlayerData {
         phaseStreak = 0;
         embeddedX = embeddedZ = Double.NaN;
         lastStartBox = null;
+        lastHeld = false;
         kbActive = false;
         attackSlowPending = false;
         resetVehicleMotion();
@@ -803,30 +1001,64 @@ public final class PlayerData {
      */
     public void onServerTeleport(double x, double y, double z, double vx, double vy, double vz, boolean keepVelocity,
                                  boolean setback, int graceMoves, boolean resend) {
+        // The speed the client leaves the teleport with: the packet's, or (relative velocity) its own, as last seen, and with every
+        // push that was on its way already. (A chorus fruit tries up to sixteen places, each of them a teleport of its own.)
+        if (!resend) {
+            noteHeard();
+            if (tx.sentSeq() + 1 - heardBefore > ClientState.BUNCHED) client.heldUntil(heardBefore, tx.sentSeq() + 1);
+            long sent = tx.sentSeq() + 1, settled = ackSeqAtTickEnd, oldest = sent - pushTicks();
+            double up = Double.isFinite(lastDeltaY) ? lastDeltaY : 0.0, flat = Math.max(0.0, lastHoriz);
+            leftWith = !keepVelocity ? Math.sqrt(vx * vx + vy * vy + vz * vz)
+                    : client.speedAfterPending(teleportReply ? leftWith : Math.hypot(flat, up), settled, oldest, sent, !lastGlided, ClientState.Velocity::size);
+            leftFlat = !keepVelocity ? Math.hypot(vx, vz)
+                    : client.speedAfterPending(teleportReply ? leftFlat : flat, settled, oldest, sent, !lastGlided, ClientState.Velocity::horizontal);
+            leftUp = !keepVelocity ? Math.max(0.0, vy)
+                    : client.speedAfterPending(teleportReply ? leftUp : Math.max(0.0, up), settled, oldest, sent, !lastGlided, v -> Math.max(0.0, v.y));
+        }
+        // How fast it goes until it hears of the teleport, whatever that leaves it.
+        if (!resend) {
+            long sent = tx.sentSeq() + 1, oldest = sent - pushTicks();
+            double up = Double.isFinite(lastDeltaY) ? lastDeltaY : 0.0;
+            ranFlat = client.speedAfterPending(teleportReply ? ranFlat : Math.max(0.0, lastHoriz), ackSeqAtTickEnd, oldest, sent, !lastGlided, ClientState.Velocity::horizontal);
+            ranUp = client.speedAfterPending(teleportReply ? ranUp : Math.max(0.0, up), ackSeqAtTickEnd, oldest, sent, !lastGlided, v -> Math.max(0.0, v.y));
+            ranDown = client.speedAfterPending(teleportReply ? ranDown : 0.0, ackSeqAtTickEnd, oldest, sent, !lastGlided, v -> Math.max(0.0, -v.y));
+        }
         // A resend is the same teleport again: the client is still wherever it was when the first one went out.
         if (!resend) {
+            unansweredBefore = teleportReply && preTeleportKnown && hasLastMove;
+            shiftedBefore = lastY - preTeleportY;
             preTeleportKnown = hasLastMove;
             preTeleportX = lastX;
             preTeleportY = lastY;
             preTeleportZ = lastZ;
             teleportClientTick = clientTicks;
             preTeleportDx = lastDx;
+            preTeleportPushed = pushedAt != Long.MIN_VALUE && clientTicks - pushedAt <= PUSHED_TICKS;
             preTeleportDy = Math.min(0.0, Math.max(lastDeltaY, earnedDy));
             preTeleportDz = lastDz;
-            if (!teleportReply) groundHeld = (byte) (!lastClaim ? 0 : lastLanded && lastDeltaY >= earnedDy - 1.0e-6 ? 2 : 1);
+            if (!teleportReply) heldLent = false;
+            if (!teleportReply) groundHeld = (byte) (!lastClaim ? 0 : lastLanded && lastFellTrue ? 2 : 1);
+            if (!teleportReply) {
+                lentY = Double.NaN;
+                // Put back well above the floor it has come down on, it goes on from up there: a floor that is lent, like one it
+                // finds in ignored moves. (Every landing a little way into the floor would make the next jump a higher one.)
+                putBackUp = setback && groundHeld == 2 && y > lastY + 0.05;
+                if (putBackUp && (floorLent || lentAhead - clientTicks > LEND_AHEAD)) groundHeld = 1;
+                else if (putBackUp) {
+                    heldLent = true;
+                    lentAt(lastX, lastY, lastZ, false);
+                }
+            }
             teleportReply = true;
             // (What the client still has of the ground is in groundHeld, and comes back with its answer.)
             lastClientOnGround = lastGroundMaybeAir = false;
         }
-        // The speed the client leaves the teleport with: the packet's, or (relative velocity) its own, as last seen.
-        double carried = keepVelocity
-                ? Math.hypot(Math.max(0.0, lastHoriz), Double.isFinite(lastDeltaY) ? lastDeltaY : 0.0)
-                : Math.sqrt(vx * vx + vy * vy + vz * vz);
         lastX = x;
         lastY = y;
         lastZ = z;
         hasLastMove = true;
         lastStartBox = null;
+        lastHeld = false;
         embeddedX = embeddedZ = Double.NaN;
         kbActive = false;
         attackSlowPending = false;
@@ -836,10 +1068,16 @@ public final class PlayerData {
             // with no drag, and a vertical baseline that predicts exactly vy for the next tick.
             lastDx = vx;
             lastDz = vz;
+            heldBackDx = heldBackDz = Double.NaN;
+            pushHeldBack = false;
             lastHoriz = Math.sqrt(vx * vx + vz * vz);
             lastDrag = 1.0;
+            // (Nor does it bring anything along of the fluid or the web that the move before it went through.)
+            lastSpecialMoveTick = lastFluidMoveTick = Long.MIN_VALUE;
             lastDeltaY = client.baselineFor(vy);
             earnedDy = lastDeltaY;
+            fall1 = Math.max(0.0, -lastDeltaY); // (what it falls with from here is the packet's as well)
+            fall2 = 0.0;
         }
         if (!setback) {
             // A real relocation: heights from before it say nothing about the fall from here.
@@ -850,9 +1088,296 @@ public final class PlayerData {
             liquidViol = 0;
             speedExcessBudget = 0.0;
             teleportMovesLeft = graceMoves;
-            graceCarry = Double.isFinite(carried) ? carried : 0.0;
+            graceCarry = Double.isFinite(leftWith) ? leftWith : 0.0;
+            gracePush = 0.0;
             graceMoveCap = graceCarry + GRACE_MOVE_SLACK;
         }
+    }
+
+    /** The last ping answered when the client's last tick ended: what was sent before it has had a tick to show. */
+    public long ackSeqAtTickEnd = Long.MIN_VALUE;
+    /** The last ping answered at the end of the tick before that. */
+    public long ackSeqTickBefore = Long.MIN_VALUE;
+
+    /** The last ping sent when anything at all came from the client (network thread), and as far as {@link #noteHeard} has read it. */
+    public volatile long heardSeq = -1L;
+    /** When that was. */
+    public volatile long heardNanos;
+    private long heardBefore = -1L, heardBeforeNanos;
+
+    /** Once per server tick: after a while without a word from the client, what it was sent in it may have got there all at once. */
+    public void noteHeard() {
+        long heard = heardSeq, at = heardNanos;
+        if (heard - heardBefore > ClientState.BUNCHED) {
+            if (!silenceUsed) {
+                silentSince = heardBefore < 0 ? Long.MIN_VALUE : heardBeforeNanos;
+                silentTicks = ticksBefore;
+            }
+            silentToSeq = heard;
+            client.heldUntil(heardBefore, heard);
+            silentView = Math.max(tx.ackedTick(), tx.viewFloorTickAt(heardBefore, VIEW_MARGIN_MILLIS));
+            silentTo = tx.tickOf(heard);
+            holdRefusals(silentView, silentTo);
+        }
+        heardBefore = Math.max(heardBefore, heard);
+        heardBeforeNanos = at;
+    }
+
+    /** What the client can have seen when it last fell silent for a while, and the tick in which it was heard of again. */
+    private long silentView = Long.MIN_VALUE, silentTo = Long.MIN_VALUE;
+
+    /**
+     * {@link #viewTick} for the blocks a click was made on. The first clicks after a lag spike were made in it or before, and come
+     * ahead of any pong that tells how long it was. Only for a client that sent nothing at all meanwhile, and only until a round
+     * trip later: one that knew the block gone before it fell silent gets nothing from it. (Hits don't get this: to fall silent
+     * and then hit people where they stood is what a cheat would do with it.) Whoever lets a click through only for this has to say so
+     * ({@link #useSilence}), so that it can be taken back.
+     */
+    public long clickViewTick() {
+        noteHeard();
+        long view = viewTick();
+        if (view == Long.MIN_VALUE || view >= silentTo || !tickEndSeen || silentSince == Long.MIN_VALUE || clockStoodStill()) return view;
+        return Math.max(tx.ackedTick(), Math.min(view, silentView));
+    }
+
+    /** {@link #clientTicks} at the end of the server's last tick. */
+    public long ticksBefore;
+    /** When the last silence began, how many ticks the client had made by then, and the ping it was heard of again at. */
+    private long silentSince = Long.MIN_VALUE, silentTicks, silentToSeq = -1L;
+    /** Something was let through that only that silence excuses, */
+    private boolean silenceUsed;
+    /** and this is what would have been said of it otherwise. */
+    private final List<Held> held = new ArrayList<>();
+
+    public record Held(CheckId id, String detail) {}
+
+    public void useSilence() {
+        silenceUsed = true;
+    }
+
+    public void holdBack(CheckId id, String detail) {
+        silenceUsed = true;
+        if (held.size() < MAX_HELD) held.add(new Held(id, detail));
+    }
+
+    private static final int MAX_HELD = 16;
+    /** Client ticks that may be missing: the one under way as it fell silent, the one as the ping came, and one for its timer. */
+    private static final int SILENT_SLACK = 3;
+
+    /**
+     * Has the client answered a ping of a time that it can't have got to yet by its own ticks? In a lag spike it goes on ticking, and all
+     * of that comes ahead of the answer to whatever was sent during the spike. (A client that hung itself reads what it was sent before
+     * it goes on: it clicks on what it knows then, and needs no excuse.)
+     */
+    private boolean clockStoodStill() {
+        long acked = tx.ackedSeq();
+        return acked >= 0 && tx.sentNanosOf(acked) - silentSince > (clientTicks - silentTicks + SILENT_SLACK) * com.theproknightgamer.sentinel.lag.TimerCheck.tickNanos();
+    }
+
+    /**
+     * After every pong: does it bear out the lag spike that clicks were let through for? If the client only kept quiet, they get reported
+     * after all (that is what this returns), and the blocks it claims to see from them are not there.
+     */
+    public List<Held> settleSilence() {
+        if (!silenceUsed) return List.of();
+        boolean stood = clockStoodStill();
+        if (!stood && tx.ackedSeq() < silentToSeq) return List.of();
+        List<Held> said = stood ? List.copyOf(held) : List.of();
+        if (stood) {
+            for (int i = 0; i < REFUSED; i++) if (refusedTick[i] >= silentTo) refusedTick[i] = refusedHeldTo[i] = Long.MIN_VALUE;
+            for (int i = 0; i < PREDICTIONS; i++) if (placeAttemptTick[i] >= silentTo) placeAttemptTick[i] = Long.MIN_VALUE;
+            silentTo = Long.MIN_VALUE;
+        }
+        held.clear();
+        silenceUsed = false;
+        return said;
+    }
+
+    /** A refusal that the client can't have seen when it fell silent got there no earlier than the end of that. */
+    private void holdRefusals(long view, long to) {
+        for (int i = 0; i < REFUSED; i++) {
+            if (refusedTick[i] != Long.MIN_VALUE && view < refusedTick[i] + 1) refusedHeldTo[i] = to;
+        }
+    }
+
+    /** The teleport before the last one was still to be answered, and by how much that one moved the player up. */
+    private boolean unansweredBefore;
+    private double shiftedBefore;
+
+    /** How long a push can be on its way: two of the player's round trips and a few ticks (as {@link ClientState.Lenient}). */
+    private long pushTicks() {
+        long rtt = tx.graceRttMillis();
+        return rtt < 0 ? 60 : Math.min(60, (2 * rtt + 300) / 50 + 1);
+    }
+
+    /** A teleport by so much rather than to a place: the client adds it to where it is, which is ahead of what the server knows. */
+    private boolean relativeX, relativeY, relativeZ;
+    private int ignoredMoves;
+    private double ignoredX, ignoredY, ignoredZ;
+    /** How much faster than it was a client gets on its own, on average over the moves that are ignored. */
+    private static final double IGNORED_GAIN = 0.2;
+
+    /** The highest floor the client has got to in the moves that are ignored, a jump at a time; and has it bounced off something? */
+    private double ignoredFloor;
+    private boolean ignoredBounce;
+    /** The last floor it is known to have stood on, in those moves or before them; NaN: it was in the air. */
+    private double stoodAt = Double.NaN;
+    private double ranFlat, ranUp, ranDown;
+
+    public void teleportRelative(boolean x, boolean y, boolean z) {
+        // (The client has not come any closer by a second one that is on its way with the first: it has moved on since that one.)
+        boolean goesOn = unansweredBefore && x && y && z && relativeX && relativeY && relativeZ;
+        relativeX = x;
+        relativeY = y;
+        relativeZ = z;
+        if (goesOn) {
+            ignoredFloor += shiftedBefore;
+            stoodAt += shiftedBefore;
+            return;
+        }
+        ignoredMoves = 0;
+        ignoredFloor = preTeleportY;
+        stoodAt = groundHeld == 2 && (!heldLent || putBackUp) ? preTeleportY : Double.NaN;
+        ignoredBounce = false;
+    }
+
+    /**
+     * Where the client was in a move that the server ignored, as a teleport is on its way.
+     *
+     * @return whether what is under it there matters (see {@link #noteIgnoredFloor}): is it somewhere it can have got to?
+     */
+    public boolean noteIgnored(double x, double y, double z) {
+        ignoredMoves++;
+        ignoredX = x;
+        ignoredY = y;
+        ignoredZ = z;
+        return relativeY && teleportReply && preTeleportKnown
+                && Math.hypot(x - preTeleportX, z - preTeleportZ) <= ignoredMoves * (leftFlat + IGNORED_GAIN) + 1.0;
+    }
+
+    /**
+     * Can the client have come to stand there in the moves that were ignored? Down as far as gravity takes it, up as far as it was rising
+     * (and a step), or a jump from the last floor it stood on. Only once until it has really stood on something again: put back into the
+     * air each time, it would never have to come down. And not all the time: it is a jump from the top of another for whoever asks for it.
+     */
+    public boolean landedAt(double x, double y, double z, double jump, double step) {
+        if (floorLent || lentAhead - clientTicks > LEND_AHEAD || !teleportReply || !preTeleportKnown
+                || Math.hypot(x - preTeleportX, z - preTeleportZ) > 1.0 + ignoredMoves * (ranFlat + IGNORED_GAIN)) return false;
+        if (y - preTeleportY > rise(ranUp, ignoredMoves) + step + 0.1 && !(y <= stoodAt + rise(jump, 20) + 0.1)) return false;
+        double v = preTeleportDy - ranDown, down = -v; // (the move that was put back was one of its ticks as well)
+        for (int k = 0; k < Math.min(ignoredMoves, 100); k++) {
+            v = (v - 0.08) * 0.98;
+            down -= v;
+        }
+        return preTeleportY - y <= down + 0.1;
+    }
+
+    /** The client goes on from a floor it had in ignored moves, in the air where the teleport has put it. */
+    public void lendFloor() {
+        floorLent = lentOff = true;
+        lentAhead = Math.max(lentAhead, clientTicks) + LEND_EVERY;
+        ownFloor = Long.MIN_VALUE;
+    }
+
+    /** The block of its own, from a click that was ignored, that the client is on now; {@link Long#MIN_VALUE}: none. */
+    private long ownFloor = Long.MIN_VALUE;
+
+    /**
+     * Have these feet come down on a block of the player's own whose click was ignored for a correction? The client has it until it hears
+     * of that, and stands on it. One of the floors that are lent (see {@link #landedAt}), for as long as it stays on that one block.
+     */
+    public boolean onOwnFloor(net.minecraft.world.phys.AABB box) {
+        if (ownFloor == Long.MIN_VALUE && (floorLent || lentAhead - clientTicks > LEND_AHEAD)) return false;
+        return ownBlockUnder(box, ownFloor) != Long.MIN_VALUE;
+    }
+
+    /** The last move did not end there. */
+    public void leaveOwnFloor() {
+        ownFloor = Long.MIN_VALUE;
+    }
+
+    /** It did. (The fall goes on for the server: a jump from there ends it, with its damage.) */
+    public void noteOwnFloor(net.minecraft.world.phys.AABB box) {
+        if (ownFloor == Long.MIN_VALUE) {
+            long under = ownBlockUnder(box, Long.MIN_VALUE);
+            lendFloor();
+            ownFloor = under;
+        }
+        lentAt((box.minX + box.maxX) * 0.5, box.minY, (box.minZ + box.maxZ) * 0.5, false);
+        lentOff = true;
+    }
+
+    /** The block from an ignored click that this box stands on; {@code only}: that one or none. */
+    private long ownBlockUnder(net.minecraft.world.phys.AABB box, long only) {
+        for (int i = 0; i < REFUSED; i++) {
+            if (!refusedFloor[i] && refusalUnseen(i) && (only == Long.MIN_VALUE || refusedPos[i] == only) && onTopOf(box, refusedPos[i])) return refusedPos[i];
+        }
+        return Long.MIN_VALUE;
+    }
+
+    /** One in so many client ticks, and a few more in advance. */
+    private static final long LEND_EVERY = 100, LEND_AHEAD = 4 * LEND_EVERY;
+    private long lentAhead;
+    /** It has come down on a floor in a move that was refused, and been put back well above it. */
+    private boolean putBackUp;
+    /** Where the lent floor is; and the client has not gone on from it yet. */
+    public double lentX, lentY = Double.NaN, lentZ;
+    public boolean lentSoft, lentOff;
+
+    private void lentAt(double x, double y, double z, boolean soft) {
+        lentX = x;
+        lentY = y;
+        lentZ = z;
+        lentSoft = soft;
+    }
+
+    /** It did: there is a floor. {@code soft}: with something around it that ends a fall without hurting. */
+    public void stands(double x, double y, double z, boolean soft) {
+        stoodAt = y;
+        lentAt(x, y, z, soft);
+        if (groundHeld != 2) heldLent = true;
+        groundHeld = 2;
+    }
+
+    public void noteIgnoredFloor(double y, double jump, boolean bouncy) {
+        ignoredBounce |= bouncy;
+        if (y > ignoredFloor && y <= ignoredFloor + rise(jump, 20) + 0.01) ignoredFloor = y;
+    }
+
+    /** How far up a speed of {@code v} takes anyone in so many ticks. */
+    private static double rise(double v, int ticks) {
+        double up = 0.0;
+        for (int k = 0; k < ticks && v > 0.0; k++) {
+            up += v;
+            v = (v - 0.08) * 0.98;
+        }
+        return up;
+    }
+
+    /**
+     * How far the answer to a teleport is from where the client had moved on to by then, as it said itself in the moves that were
+     * ignored. Of those counts what it can have done: along the ground at the speed it had; upwards with that and a jump, also from
+     * a floor it got to. (After a second without an answer the server sends the place itself, which ends this.)
+     *
+     * @param held it was in something that carries it up (a fluid, a ladder, levitation)
+     */
+    public double answerOff(double dx, double dy, double dz, double jump, boolean held, boolean gliding) {
+        double len = Math.sqrt(dx * dx + dy * dy + dz * dz);
+        if (!teleportReply || ignoredMoves == 0 || !preTeleportKnown) return len;
+        double x = relativeX ? ignoredX - preTeleportX : 0.0, y = relativeY ? ignoredY - preTeleportY : 0.0,
+                z = relativeZ ? ignoredZ - preTeleportZ : 0.0;
+        double far = Math.hypot(x, z), most = ignoredMoves * ((gliding ? leftWith : leftFlat) + IGNORED_GAIN);
+        if (far > most) {
+            x *= most / far;
+            z *= most / far;
+        }
+        double up = Math.max(rise(Math.max(ignoredBounce ? leftWith : leftUp, jump), ignoredMoves),
+                Math.min(ignoredFloor - preTeleportY + rise(jump, ignoredMoves), ignoredMoves * (leftFlat + IGNORED_GAIN)));
+        if (gliding || held) up = Math.max(up, ignoredMoves * ((gliding ? leftWith : leftUp) + IGNORED_GAIN));
+        double down = ignoredMoves * (leftWith + 0.04 * (ignoredMoves + 1)); // (gravity adds 0.08 a tick)
+        y = Math.max(-down, Math.min(y, up));
+        double off = Math.sqrt((dx - x) * (dx - x) + (dy - y) * (dy - y) + (dz - z) * (dz - z));
+        return off < len ? off : len; // (also for a NaN)
     }
 
     /** A move the server ignores, with a teleport on its way to the client: all that counts is what it says of the ground. */
@@ -860,6 +1385,7 @@ public final class PlayerData {
         lastClaim = onGround;
         if (!onGround) groundHeld = 0;
         else if (groundHeld == 0) groundHeld = 1;
+        if (groundHeld != 2) heldLent = false;
     }
 
     /**
@@ -870,7 +1396,7 @@ public final class PlayerData {
     public void onMountChange(int graceMoves) {
         vehicleMovesLeft = graceMoves;
         if (teleportMovesLeft <= 0 || !Double.isFinite(graceMoveCap)) {
-            graceCarry = 0.0;
+            graceCarry = gracePush = 0.0;
             graceMoveCap = GRACE_MOVE_SLACK;
         }
     }

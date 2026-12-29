@@ -242,9 +242,13 @@ public final class SampleBridge {
 
         Vec3 previous = data.lastServerVelocity;
         data.lastServerVelocity = velocity;
+        Vec3 jump = data.ownJump;
+        data.ownJump = null;
         if (previous == null) return;
 
-        Vec3 impulse = velocity.subtract(previous);
+        // The player's own jump is no launch: only what is left of the change without it is looked at.
+        Vec3 own = jump == null ? Vec3.ZERO : ownPart(player, velocity.subtract(previous), jump, velocity);
+        Vec3 impulse = velocity.subtract(previous).subtract(own);
         // Two ways to recognise a launch, because mods use both and the bigger ones use the second:
         //
         //  (a) vanilla flagged an impulse (hasImpulse / hurtMarked) and the velocity really did change. That
@@ -258,7 +262,7 @@ public final class SampleBridge {
         // in ordinary play accelerates a player this hard — gravity manages 0.08 per tick, fluid flow 0.014,
         // being shoved by a mob 0.05 — so the two cases together stay comfortably clear of normal movement.
         boolean flagged = broadcasting && impulse.lengthSqr() >= MIN_IMPULSE_DELTA * MIN_IMPULSE_DELTA;
-        boolean accelerated = velocity.length() - previous.length() >= MIN_IMPULSE_DELTA;
+        boolean accelerated = velocity.subtract(own).length() - previous.length() >= MIN_IMPULSE_DELTA;
         if (!flagged && !accelerated) return;
         if (isOrdinaryJump(player, impulse, velocity)) return;
 
@@ -275,9 +279,50 @@ public final class SampleBridge {
     private static final double BASE_JUMP_POWER = 0.42;
     /** Horizontal change below which an impulse counts as purely vertical. */
     private static final double JUMP_LATERAL_SLACK = 0.05;
+    /** What a sprinting jump adds along the facing (LivingEntity#jumpFromGround). */
+    private static final double SPRINT_JUMP_BOOST = 0.2;
 
     /**
-     * Is this just the player jumping?
+     * The player jumped (vanilla's {@code jumpFromGround}, called on their move packet), and the server's velocity
+     * went from {@code before} to {@code after}. Remembered until the next velocity sample if it was a jump they can
+     * make themselves; one a mod has made stronger is a launch like any other and keeps its grace.
+     */
+    public static void onOwnJump(ServerPlayer player, Vec3 before, Vec3 after) {
+        try {
+            PlayerData data = PlayerDataRegistry.get(player.getUUID());
+            if (data == null) return;
+            Vec3 aside = new Vec3(after.x - before.x, 0.0, after.z - before.z);
+            if (after.y > jumpCeiling(player) + 0.05 || aside.length() > SPRINT_JUMP_BOOST + 0.05) return;
+            data.ownJump = data.ownJump == null ? aside : data.ownJump.add(aside);
+        } catch (Throwable t) {
+            Guard.report("own jump", t);
+        }
+    }
+
+    /**
+     * How much of a change in velocity is the player's own jump. Sideways, anything up to what the jump added, not
+     * just exactly that: a wall in the way or friction takes some or all of it off again before the sample. Upwards,
+     * as far as a jump goes.
+     */
+    private static Vec3 ownPart(ServerPlayer player, Vec3 change, Vec3 jump, Vec3 velocity) {
+        double up = Math.max(change.y, 0.0) - Math.max(velocity.y - jumpCeiling(player) - 0.05, 0.0);
+        return new Vec3(between(change.x, jump.x), Math.max(up, 0.0), between(change.z, jump.z));
+    }
+
+    /** The value nearest to {@code v} from nothing to {@code most} (which may be negative). */
+    private static double between(double v, double most) {
+        return most < 0.0 ? Mth.clamp(v, most, 0.0) : Mth.clamp(v, 0.0, most);
+    }
+
+    /** The upward speed of this player's jump, from their Jump Boost rather than assumed. */
+    private static double jumpCeiling(ServerPlayer player) {
+        MobEffectInstance boost = player.getEffect(MobEffects.JUMP);
+        return BASE_JUMP_POWER + (boost == null ? 0.0 : 0.1 * (boost.getAmplifier() + 1));
+    }
+
+    /**
+     * Is this just the player jumping, or as much as that? (A sprinting jump also goes sideways; the exact jumps the
+     * server makes on a move packet are taken off beforehand, see {@link #onOwnJump}.)
      *
      * <p>It has to be asked, because a jump raises {@code hasImpulse} and changes vertical velocity by about
      * 0.5 in one tick — comfortably past the launch threshold. Left in, every jump would open a grace window
@@ -293,10 +338,7 @@ public final class SampleBridge {
     private static boolean isOrdinaryJump(ServerPlayer player, Vec3 impulse, Vec3 velocity) {
         if (impulse.y <= 0.0) return false;
         if (Math.abs(impulse.x) >= JUMP_LATERAL_SLACK || Math.abs(impulse.z) >= JUMP_LATERAL_SLACK) return false;
-        double ceiling = BASE_JUMP_POWER;
-        MobEffectInstance boost = player.getEffect(MobEffects.JUMP);
-        if (boost != null) ceiling += 0.1 * (boost.getAmplifier() + 1);
-        return velocity.y <= ceiling + 0.05;
+        return velocity.y <= jumpCeiling(player) + 0.05;
     }
 
 

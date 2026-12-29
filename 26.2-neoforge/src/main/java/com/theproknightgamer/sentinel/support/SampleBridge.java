@@ -13,7 +13,9 @@ import com.theproknightgamer.sentinel.enforce.DropDecision;
 import com.theproknightgamer.sentinel.enforce.Enforcer;
 import com.theproknightgamer.sentinel.lag.BlockChanges;
 import com.theproknightgamer.sentinel.lag.EntityHistory;
+import com.theproknightgamer.sentinel.lag.OwnPing;
 import com.theproknightgamer.sentinel.lag.TimerCheck;
+import com.theproknightgamer.sentinel.lag.Transactions;
 import com.theproknightgamer.sentinel.mixin.EntityFlagsAccessor;
 import com.theproknightgamer.sentinel.mixin.FireworkRocketEntityAccessor;
 import com.theproknightgamer.sentinel.util.Exemptions;
@@ -137,12 +139,13 @@ public final class SampleBridge {
      * A move packet whose position vanilla ignores (a teleport is under way): only its rotation counts, and its ground. (The
      * position tells whether it touched a ladder.)
      */
-    public static void onIgnoredMove(ServerPlayer player, double x, double y, double z, float yaw, float pitch, boolean hasRot,
-                                     boolean onGround) {
+    public static void onIgnoredMove(ServerPlayer player, double x, double y, double z, float yaw, float pitch, boolean hasPos,
+                                     boolean hasRot, boolean onGround) {
         try {
             PlayerData d = Config.enabled() ? PlayerDataRegistry.get(player.getUUID()) : null;
             if (d == null) return;
             d.onIgnoredMove(onGround);
+            if (hasPos) MovementChecks.ignored(player, d, x, y, z, onGround);
             glideEndsOn(player, d, x, y, z);
             if (d.glideOn != null) {
                 d.glideOn.step(player, d, hasRot ? yaw : d.sentYaw(player), hasRot ? pitch : d.sentPitch(player), tick(player),
@@ -172,7 +175,11 @@ public final class SampleBridge {
         RotationChecks.onTickEnd(player, d);
         d.tickEndSeen = true;
         d.clientTicks++;
+        d.shiftAtTickEnd = player.isShiftKeyDown();
         d.ackAtClientTick[(int) (d.clientTicks & 15)] = d.tx.ackedTick();
+        d.viewAtTickEnd = d.viewTick();
+        d.ackSeqTickBefore = d.ackSeqAtTickEnd;
+        d.ackSeqAtTickEnd = d.tx.ackedSeq();
         // (Every tick, also those a teleport is on its way in: its pings go on being answered.)
         if (player.connection.hasClientLoaded()) d.notePings(d.tx.ackedSeq(), MovementChecks.KB_HELD_TICKS);
         MovementChecks.followSwim(player, d, awaitingTeleport);
@@ -195,9 +202,20 @@ public final class SampleBridge {
         d.digStartedThisTick = Long.MIN_VALUE;
         if (awaitingTeleport) {
             d.movedThisTick = false;
+            d.client.unwatched(d.tx.ackedSeq() + 1);
+            return DropDecision.PASS;
+        }
+        if (d.loading(tick)) {
+            d.movedThisTick = false; // (what pushes it goes on adding up until it moves)
             return DropDecision.PASS;
         }
         return MovementChecks.onClientTickEnd(player, d, tick);
+    }
+
+    /** The client says that it has loaded its level: its player ticks from here on. */
+    public static void onLoaded(ServerPlayer player) {
+        PlayerData d = PlayerDataRegistry.get(player.getUUID());
+        if (d != null) d.loading = false;
     }
 
     /** A move-vehicle packet from the rider currently controlling {@code vehicle}. */
@@ -338,23 +356,33 @@ public final class SampleBridge {
     // ---- Transactions ----
 
     /**
-     * Netty thread: a pong for one of Sentinel's pings arrived. Validated and fed to Timer here, in arrival order,
+     * Netty thread: a pong arrived. One for a ping of Sentinel's is validated and fed to Timer here, in arrival order,
      * then replayed onto the server thread through the same queue game packets are processed from — so the server
      * sees the acknowledgement exactly between the packets it arrived between.
+     *
+     * @return whether it was for one of Sentinel's
      */
-    public static void onPongNetty(ServerPlayer player, PlayerData d, int id) {
+    public static boolean onPongNetty(ServerPlayer player, PlayerData d, int id) {
         try {
-            pongNetty(player, d, id);
+            long seq = d.tx.resolveNetty(id);
+            if (seq < 0) {
+                if (seq == Transactions.UNASKED && d.tx.aheadOfItsPing(id) && !d.bypass) {
+                    Enforcer.handle(player, d, CheckId.TRANSACTION, "pong ahead of its ping");
+                }
+                return false;
+            }
+            pongNetty(player, d, seq);
         } catch (Throwable t) {
             Guard.report("pong", t);
         }
+        return true;
     }
 
     /**
      * The acknowledgement of one ping, queued as a packet of its own so it is handled exactly where its pong sat in
      * the stream. (It borrows the pong's packet type, which is only ever read to label an error report.)
      */
-    private record Ack(PlayerData data, long seq) implements Packet<ServerCommonPacketListener> {
+    private record Ack(ServerPlayer player, PlayerData data, long seq) implements Packet<ServerCommonPacketListener> {
         @Override
         public PacketType<? extends Packet<ServerCommonPacketListener>> type() {
             return CommonPacketTypes.SERVERBOUND_PONG;
@@ -363,16 +391,16 @@ public final class SampleBridge {
         @Override
         public void handle(ServerCommonPacketListener listener) {
             data.tx.ack(seq, System.nanoTime());
+            try {
+                for (PlayerData.Held h : data.settleSilence()) Enforcer.handle(player, data, h.id(), h.detail());
+            } catch (Throwable t) {
+                Guard.report("silence", t);
+            }
         }
     }
 
-    private static void pongNetty(ServerPlayer player, PlayerData d, int id) {
-        long seq = d.tx.resolveNetty(id);
+    private static void pongNetty(ServerPlayer player, PlayerData d, long seq) {
         long expected = d.tx.nettyExpected();
-        if (seq < 0) {
-            if (!d.bypass) Enforcer.handle(player, d, CheckId.TRANSACTION, "unknown pong id=" + Integer.toHexString(id));
-            return;
-        }
         if (seq != expected && !d.bypass) {
             // The vanilla client answers every ping, once, in order. Skipping or reordering answers is a client
             // curating which world state the server believes it has seen.
@@ -383,7 +411,7 @@ public final class SampleBridge {
         MinecraftServer server = player.level().getServer();
         if (server == null || player.connection == null) return;
         try {
-            server.packetProcessor().scheduleIfPossible(player.connection, new Ack(d, seq));
+            server.packetProcessor().scheduleIfPossible(player.connection, new Ack(player, d, seq));
         } catch (RejectedExecutionException ignored) {
             // server shutting down
         }
@@ -456,6 +484,7 @@ public final class SampleBridge {
             d.client.clearChunks();
             d.client.clearVelocity();
             d.rot.serverTurn(bind);
+            d.startLoading(tick);
         } else if (packet instanceof ClientboundPlayerAbilitiesPacket) {
             d.client.abilities.mark(d.tx, tick);
         } else if (packet instanceof ClientboundPlayerRotationPacket) {
@@ -496,7 +525,6 @@ public final class SampleBridge {
             LOGGER.info("[Sentinel] teleport {} setback={} keepVelocity={} pending={}", player.getName().getString(),
                     setback, keepVelocity, d.client.describeVelocity());
         }
-        d.client.clearVelocity();
         d.rot.interrupt();
         d.rot.teleportReply = true;
         if (!resend) {
@@ -507,6 +535,7 @@ public final class SampleBridge {
         }
         d.onServerTeleport(player.getX(), player.getY(), player.getZ(), vx, vy, vz, keepVelocity, setback,
                 setback ? 0 : Config.graceTeleport(), resend);
+        d.client.clearVelocity();
         if (!setback && !resend) d.lastArrivalTick = tick(player);
     }
 
@@ -586,11 +615,13 @@ public final class SampleBridge {
         d.droppedClicks.drain(p);
         if (d.tx.pingDue(now)) {
             int id = d.tx.nextPing(tick, now);
-            p.connection.send(new ClientboundPingPacket(id));
+            p.connection.send(new OwnPing(id, d.tx.sentSeq()));
         }
         d.observeUse(p.isUsingItem(), tick); // what came after this tick's move
         // After the ping: these windows are bound to the next one, which follows the next tick's broadcasts.
         glideTickEnd(p, d, tick);
+        d.noteHeard();
+        d.ticksBefore = d.clientTicks;
         d.acksWithheld = false;
         if (d.bypass) return;
         // Pong lag is only held against a client that is demonstrably alive and ticking live: a frozen or stalled

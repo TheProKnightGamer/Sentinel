@@ -1,7 +1,7 @@
 package com.theproknightgamer.sentinel.antidupe;
 
 import com.theproknightgamer.sentinel.data.CheckId;
-import net.minecraft.network.chat.Component;
+import com.theproknightgamer.sentinel.disguise.Disguise;
 import net.minecraft.network.protocol.Packet;
 import net.minecraft.network.protocol.common.ServerboundCustomPayloadPacket;
 import net.minecraft.network.protocol.game.ServerboundSetCreativeModeSlotPacket;
@@ -38,7 +38,9 @@ public final class SplitGuard {
             // configuration phase: no player yet
         }
         if (player != null) DataLimits.refuse(player, CheckId.BAD_PAYLOAD, problem, false);
-        else AntiDupe.LOGGER.warn("Refused a split packet from {}: {}", context.connection().getRemoteAddress(), problem);
-        context.disconnect(Component.literal("Sentinel: " + problem));
+        // Always: this disconnects whatever the check's level, and the player is not told why.
+        AntiDupe.LOGGER.warn("Refused a split packet from {}: {}",
+                player != null ? player.getName().getString() : context.connection().getRemoteAddress(), problem);
+        context.disconnect(Disguise.kickText(CheckId.BAD_PAYLOAD.key));
     }
 }

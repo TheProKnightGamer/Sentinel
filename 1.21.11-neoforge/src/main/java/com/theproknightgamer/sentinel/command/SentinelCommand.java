@@ -6,12 +6,17 @@ import com.mojang.brigadier.arguments.StringArgumentType;
 import com.mojang.brigadier.builder.LiteralArgumentBuilder;
 import com.mojang.brigadier.context.CommandContext;
 import com.mojang.brigadier.exceptions.CommandSyntaxException;
+import com.mojang.brigadier.suggestion.Suggestions;
+import com.mojang.brigadier.suggestion.SuggestionsBuilder;
+import com.mojang.brigadier.tree.LiteralCommandNode;
 import com.theproknightgamer.sentinel.Config;
 import com.theproknightgamer.sentinel.data.CheckId;
 import com.theproknightgamer.sentinel.data.PlayerData;
 import com.theproknightgamer.sentinel.data.PlayerDataRegistry;
 import com.theproknightgamer.sentinel.data.PlayerRecord;
 import com.theproknightgamer.sentinel.data.Records;
+import com.theproknightgamer.sentinel.disguise.Disguise;
+import com.theproknightgamer.sentinel.disguise.PingPattern;
 import com.theproknightgamer.sentinel.enforce.Mode;
 import com.theproknightgamer.sentinel.util.Exemptions;
 import net.minecraft.ChatFormatting;
@@ -27,6 +32,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 
 /** {@code /sentinel ...} — runtime control. Requires permission level 2 (gamemasters/op). */
 public final class SentinelCommand {
@@ -107,7 +113,23 @@ public final class SentinelCommand {
                 .then(Commands.argument("count", IntegerArgumentType.integer(1, 100))
                         .executes(ctx -> showTop(ctx, IntegerArgumentType.getInteger(ctx, "count")))));
 
-        dispatcher.register(root);
+        dispatcher.getRoot().addChild(unseen(root.build()));
+    }
+
+    /**
+     * Asked to complete "/", the server answers every player with all of its commands, also those the player may not use
+     * (Brigadier asks each node without looking at its requirement). This one stays out of that.
+     */
+    private static LiteralCommandNode<CommandSourceStack> unseen(LiteralCommandNode<CommandSourceStack> node) {
+        LiteralCommandNode<CommandSourceStack> copy = new LiteralCommandNode<>(node.getLiteral(), node.getCommand(),
+                node.getRequirement(), node.getRedirect(), node.getRedirectModifier(), node.isFork()) {
+            @Override
+            public CompletableFuture<Suggestions> listSuggestions(CommandContext<CommandSourceStack> ctx, SuggestionsBuilder builder) {
+                return canUse(ctx.getSource()) ? super.listSuggestions(ctx, builder) : Suggestions.empty();
+            }
+        };
+        node.getChildren().forEach(copy::addChild);
+        return copy;
     }
 
     /** What is running, in what mode, and whether anything inside Sentinel has been failing. */
@@ -123,7 +145,8 @@ public final class SentinelCommand {
         }
         feedback(ctx, (Config.enabled() ? "enabled" : "DISABLED") + " | mode=" + Config.globalMode()
                 + " firewall=" + Config.firewallMode() + " | checks: " + (CheckId.COUNT - disabled) + " on, " + disabled + " off"
-                + " | players: " + tracked + " tracked, " + bypassed + " bypassed");
+                + " | players: " + tracked + " tracked, " + bypassed + " bypassed"
+                + " | pings: " + (Disguise.pings() == PingPattern.OFF ? "not disguised" : "disguised as " + Disguise.pings()));
         int errors = com.theproknightgamer.sentinel.util.Guard.totalFailures();
         feedback(ctx, errors == 0 ? "no internal errors since the server started"
                 : errors + " internal error(s) since the server started - see the server log for \"[Sentinel] internal error\"");

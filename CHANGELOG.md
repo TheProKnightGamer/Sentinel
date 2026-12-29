@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+### Disguise: players can no longer tell that it is Sentinel
+
+New `disguise` config section; the README says what each setting does.
+
+- Pings are numbered like another anticheat's (1.21.11 and 26.2). They all carried a tag of Sentinel's own, so one packet
+  was enough to know it. Because the ids no longer say whose they are, a pong is matched to its ping by the order of the
+  stream; other mods' pings are followed as well, even with the same ids. A pong that answers no open ping is now ignored,
+  as it moves nothing, unless it is for the ping that would go out next: a client answering ahead. Skipped, swapped and
+  withheld ones are detected as before.
+- Players no longer find Sentinel in the pack list the server sends while they join, in `/neoforge mods`, `/forge mods` and
+  `/config showfile`, or on Forge 1.20.1 in the server list and the login handshake. Operators still do.
+- `/sentinel` is no longer suggested to players who may not use it. Asked to complete "/", the server names every player all
+  of its commands, whatever they need.
+- **Changed:** a kicked player is told what vanilla's `/kick` says instead of "[Sentinel] Kicked for unfair advantage" and
+  the check. `disguise.kickMessage` sets another text, `{check}` in it the check. The log has a line for every kick, with the
+  check and the measurements, also with alerts off, and one for every connection refused for a split packet.
+
 ### NeoForge 26.2
 
 - **New build: `26.2-neoforge`**, with everything the 1.21.11 build has. The movement models follow 26.2's physics: the
@@ -16,7 +33,8 @@ and what Sentinel reported about them was fixed at its cause:
 
 - several pushes in flight at once, pushes cut short by a wall or a ceiling, pushes on top of a hop out of water or of
   swimming up, and pushes under Slow Falling or Levitation;
-- jumps and pushes towards the edge of a low ceiling: vanilla keeps all of their sideways motion and none of the rise;
+- jumps and pushes towards the edge of a low ceiling: vanilla keeps all of their sideways motion and none of the rise (also
+  when that ceiling is a block the server refused, which only the client shows for a round trip);
 - a rocket's last boost after a glide has ended, a glide restarted under the same rocket or stopped by the client alone, a
   jump off the ground with the glide still on, in any direction, gliding along a wall, under Slow Falling and onto soul sand;
 - the friction at the edge of ice and of soul sand, steps and slabs taken while falling, sneaking at an edge, webs next to
@@ -61,10 +79,157 @@ and what Sentinel reported about them was fixed at its cause:
   a correction;
 - standing for a moment on one's own block whose click was ignored, and the other half of a door clicked that way;
 - a web touched by less than a thousandth of a block, and a blast that arrives in the very tick of a bounce on slime;
+- a push into a wall or a ceiling that the next blast takes away: to the client it was still there, and stopped the player;
+- a push that a wall takes whole in a tick without a position, followed by another one;
+- a jump in powder snow (0.63 blocks up) that has just gone;
+- a hop out of water at 0.3 that ends less than 0.03 above the edge: still in the air, without the ground's drag;
+- a push one tick after a correction back onto the floor: the client is not on the ground in that tick yet;
+- a blast that just cancels a fall a hair above the floor: the player has not landed, and keeps the air's drag for a tick;
+- a hit on its way while a hop in shallow water ends at a ceiling: the tick back down (0.005) was taken for the hit;
+- a blast on its way while a wall takes the rest of a hit: a step off that wall no longer passes for the blast;
+- a block of its own that the server refused stops a player as well: it is a wall to the client until it hears of that;
+- water that has gone, but not for the client yet: it swims on in it, with Depth Strider faster than anything in the air;
+- a glider that brakes with someone right behind: the shove counts along what the glide does not explain;
+- a bounce off the edge of a slime block that the same move has already left, or off one that has just gone;
+- a bounce off slime that has just gone: from there on the client is in the air, with the air's drag, however small the bounce,
+  and at the very top of a hop, where it is level for a tick; and on 1.21.11 whoever stands on slime is on and off the ground
+  every other tick;
+- someone who sneaks at an edge as a blast comes, also at the edge of a block that only their client still shows, or that turns
+  back from the edge: whether the edge has held them or not, and with how much of their speed they go on, is not known;
+- a hit on ice or slime that has just gone, which may already wear off with the drag of plain ground;
+- a blast in the tick after a sprint-jump against a block: the block took part of the jump, which was read as the blast;
+- a post that stops a push and is behind the player by the end of the same move, or that the player overlaps by less than a
+  thousandth of a block, also when the next blast takes it away;
+- a hit and a blast from above in the same tick (the blast takes something off the rise), and two pushes sent together of which
+  the client has the first a tick before the second;
+- the first steps after a teleport out of the air: the client is in the air for one more tick, wherever it stands;
+- a block of its own that the server refused, stood on through a lag spike;
+- a block placed as a lag spike began, in a cell that somebody had stepped into by the time the click arrived;
+- a trapdoor or a slab over the head, in the very cell the head is in, that the server refused: it is a ceiling all the same;
+- digging a block that somebody else has swapped for a harder one meanwhile (`fast_break`);
+- a look right along the edge between two blocks, which counted as one through a wall;
+- being thrown up by slime or a bed among vines or ladders (`fastclimb`);
+- a hit on somebody whom a correction has put back into a block that only their own client shows: the client pushes itself out of
+  it at 0.1 a tick, whatever the hit had made of its speed;
+- a click or a hit in the tick after somebody had to duck under a block, or got up from crawling to a crouch: the eyes were taken to be
+  where the server still had them (`notLooking`);
+- two pushes close together, the first cut short by a ceiling that has gone since, as the player ducked under it: the second was taken
+  for used up a tick early, and its real move was then `speed` and `fly`. The same where a sneaker slid on over a floor that had gone;
+- a push into a wall that starts at head height, in the very tick somebody begins to sneak: the body is still the standing one then;
+- being shoved by somebody who has just been teleported away (a pearl), whom the client still sees beside it (`speed`);
+- a bot that ticks with the server landing on powder snow, which holds it for one tick (`fly`, `no_fall`, `speed`); clients were never reported there;
+- a push that is still on its way when a client catches up on a stall: its ticks all arrive at once, and no longer count as
+  time in which it should have answered,
+- a rocket's last boost as a glide ends, with one push just taken in the glide and the next still on its way,
+- a click in the moment between opening an elytra that has just been taken off and hearing of that: a glider's eyes are low,
+- hitting somebody while flying on from a push whose move the server has refused, before hearing of that,
+- a blast from above that presses a falling player onto the floor and past the corner of a half block: they step over it,
+- a hit or a blast that carries a swimmer over the bank with a hair to spare: they fly on for a tick, and slide further than who walks,
+- a hit in the tick somebody presses the sneak key with a half block two blocks up ahead: they make that move upright still, the
+  half block takes the rise, and the push shows sideways only,
+- the same with a half block right in front of the head: it stops the part of the push that goes at it,
+- a step onto a carpet from a hair above the floor, with a blast on its way: the low step was read as that blast's lift,
+- two pushes in a row in powder snow, a bush or a web: what holds the player takes all the speed of the first, and the second starts from nothing,
+- falling on out of water, snow or a web that had already gone for everybody but the player's own client: it goes on with 0.8 of its speed, or with none,
+- a hit in the tick somebody comes out of a sweet berry bush, a web or powder snow, which takes all of the push but one move's worth;
+- pushes on top of a bounce off slime: which of several had arrived was read wrong, and one was taken for another or for none;
+- slime holds back whoever walks on it, so a push against the way they went shows nearly whole; and on 1.21.11 whoever stands
+  still on it is off the ground every other tick;
+- a pearl onto slime, which throws the player up with the speed of the fall before the pearl;
+- a jump right after a correction by a player who had come down while it was on its way: the client still has that ground (let go
+  a few times and then once in five seconds: put back into the air on purpose, it would be a jump from the top of another);
+- a blast or a hurt that sends a player down onto slime: it throws them back up as fast as that sent them down, however short
+  the fall was;
+- the first step on foot after a glide that ended a hair above the floor: the player is not standing there yet;
+- the two halves of a blast, its push and the motion that this left the player with: they can look the same, and arrive a
+  tick or two apart;
+- a push that arrives in the first moves after a teleport: the player goes on with it afterwards;
+- a wall that takes a push whole and goes in the same blast, while the player just stands there; and a block of its own that
+  the server refused over a player's head, which cuts a jump or a push short;
+- flowing water that sinks step by step before it is gone, and an elytra dive into water that has just gone;
+- sneaking on a floor that has just gone, or in the tick after landing past an edge: the client still holds back from it;
+- standing up from sneaking under a ceiling two blocks up, just as a hit comes; also when it comes a tick later, and the head is
+  at the ceiling already;
+- a push that sneaking at an edge takes whole, while the player just stands there;
+- a blast that throws a player out of shallow water in the last centimetres of sinking to its floor: still in the air;
+- that push still counts for whoever lets go of sneak a tick later: an edge, unlike a wall, takes nothing of it;
+- a blast in the tick after a jump that came right after a pearl: the jump ran on the ground, and took the ground's drag;
+- a carpet, a trapdoor or a slab that has just gone from under the edge of a player's feet: what they slid on was the block
+  under that one, not the one under the middle of the player;
+- hits on someone who falls fast while the server makes up for a stall with quick ticks: several of them pass between two
+  pings, and the client has already been sent what happened in them;
+- a client that is still loading its level after a respawn, a join or a change of dimension: its player does not tick, so it
+  stands still whatever hits it, and goes off with all the pushes at once when the level is there; and its first tick after a
+  respawn, which was taken for a sign of where it is and nothing else;
+- running out of a crowd: each player or mob in it shoves by up to 0.05 a tick, and seven of them on one side were more than
+  the most that was allowed for;
+- a blast in the tick after climbing out of water at a bank: the last tick in the water ends with 0.3 upwards;
+- a block the server refused because of a mob that had been far away and has just come back into its place;
+- breaking one's own slime in the tick after landing on it, a bounce off slime the server refused, and a blast that adds to a
+  bounce off the slime it takes away, or that comes right after one;
+- a blast in the moment a chorus fruit takes the player away: it arrives with the speed the blast gave it;
+- riding out of the top of a bubble elevator two blocks by two, or a glide out of it: where four columns meet, every top cell
+  adds to the speed;
+- a hit in the moment someone who sneaks under slabs taps jump: the ceiling is on the head already, so the jump leaves the ground
+  without rising;
+- blasts and a chorus fruit (or `tp ~ ~ ~`) that all arrive at once after a lag spike;
+- placing against a block, or digging it, just as the connection stands still, when somebody takes the block away meanwhile;
+- a bubble column whose soul sand has just been taken away, or whose water a sponge has: for the server it is plain water or
+  air, the client still rides up it, a swimmer faster still;
+- a teleport by so many blocks (`tp ~3 ~ ~`, or the sixteenth of a block that farmland gives way when it is trampled) on a slow
+  connection: the client adds them to where it has got to by then, also up stairs, in a bubble column or off slime, and also when a
+  second one comes before the first is answered;
+- wading along an edge under water with sneak tapped: the client holds back there as on land, and goes on at its full speed;
+- a glide into water that has just gone, with Depth Strider, Dolphin's Grace or Slow Falling, in a bubble column, or shoved on by
+  others in it;
+- the friction of slime and ice that a blast has just taken, that has just become another block, or that the server refused: the
+  client still slides on it, and has the push of plain ground on stone that has just become ice. A carpet or a slab on ice is as
+  slippery as the ice, also when it is taken away;
+- two blasts in consecutive ticks right after a teleport: a push that lifts by a few hundredths of a block is a flight, with the
+  drag of one;
+- a hop onto a bank with a push on its way, also when the player has slid past the bank's corner by then or the bank is gone,
+  and jump or sneak held in the water when a push comes with just about the speed the player had;
+- a push that comes with a step over the corner of a stair that has just gone, or with one onto a block that the same blast took;
+- a blast that takes the roof a sneaking player's head is at: the server has them standing at once, the client still crouches;
+- a push on its way to a player who is shoved by someone next to them: the shove was read as the push, and the push, when it came,
+  as speed;
+- a player whose client crawls under a block of its own that the server never placed, while the server has them standing;
+- a push that ends on slime, which takes more than half of what is left of it, also slime that is just being broken;
+- blocks put where only the client's player is by then: it falls on in them to the floor, and jumps from there after the
+  correction;
+- landing on one's own block whose click the server ignored for a correction on its way: before the correction arrives, and jumping
+  from where that puts the player back, or after it, and jumping off that block (counted, as other landings in ignored moves are;
+  for damage the fall goes on);
+- a bounce off slime that holds the player by less than a thousandth of a block, taken for a push still on its way;
+- one shove in a glide by someone who was next to the player only on the client: it was counted again on each tick that it
+  lasted. What does not wear off with the glide's drag, or lifts, still counts every tick;
+- a push while slime holds a player back at the end of a small bounce: the slowdown was taken for the push;
+- a push that ends at an edge for a sneaking player, when it is the speed they had that turns it there and not the push itself;
+- a push along a block at head height just after letting go of sneak: the client stands up a tick before the server, and its head
+  runs into what is still over the body here;
+- a hit into a doorway with a blast right behind it: the rise that the first gave up for the lintel was taken for the blast, a tick
+  too early; and a step onto a carpet, which is as high as some blasts lift;
+- a hit towards a carpet with a slab next to it: raised, the player would have come less far, so vanilla keeps them on the floor;
+- the first ticks after a strong Levitation (a map's jump pad), and falls that the bounciness attribute hands back beside honey or
+  slime (26.2);
 - bursts of clicks after a network stall: digging, item use and container clicks now have a token bucket, as moves had.
 
 Each allowance needs its cause to have happened, and new cheat scenarios try to use them without it. A glide now also has a
 lower limit on how fast it comes down, and a glide packet from a player with nothing to glide with counts for nothing.
+A wall beside the player used to excuse from a whole push, also along the wall: now it only takes the part that runs into it. An
+edge that a sneaker is held back from takes no more than that either, and only a hole is an edge, not a floor that has changed (a
+torch put to one's own feet in the tick of the hit would do).
+A push that arrives in the first moves after a teleport counts once, however late the client answers, and one that a player
+standing still has long had is not there to be taken with a later teleport; a teleport by so much may be answered from where
+the client can have got to on foot, not from anywhere it says, and not by way of the inside of a wall; of two gliders only the
+one in front can be shoved on by the other; a glide into water that has just gone goes on as a swim, not as anything at all; a
+glider that scoops up its own bubble column is not thrown up by it any more; and breaking the ice underfoot before each step
+gives the push of plain ground or the drag of ice, not both (that was a block a tick).
+A rise that can't be told from a bounce off slime, or from what a block that holds the player does, has a limit now: what they were
+handed (a jump, a fall's speed, the pushes on their way) and half as much again. Anything higher is reported as a leap.
+A move the server refuses leaves nothing behind to go on from: no landing for a drop straight down to the floor, on slime and
+beds neither, no way out of a web or water that only that move went through, and one jump from up there about every five seconds
+for whoever says that it had landed in the meantime. That landing ends the fall, too, and hurts as much as any other.
 
 The rest of this section is about the 1.21.11 and 1.20.1 builds; the 26.2 build started from the 1.21.11 one with all of it.
 
@@ -276,6 +441,20 @@ themselves were not reproduced there.
 - The combat exemption after a teleport or mount change lasts one round trip (6-18 ticks, from vanilla's latency
   capped at 300 ms) instead of the full 40- or 20-tick movement grace. A chorus fruit or a boat used to buy one to
   two seconds of attacks with no reach or aim check.
+
+### Sprint-jumping no longer switches the movement checks off (1.20.1)
+
+- **A sprint-jump counted as a launch.** Its push of 0.2 along the facing passed for a server push, and every one opened a
+  grace of about 1.4 seconds. Whoever kept sprint-jumping was never judged for speed or fly. The player's own jump is
+  now taken off the change in velocity (hook on `jumpFromGround` in the move packet); a jump that a mod made
+  stronger, a hit, an explosion or any other push keeps its grace.
+- **Jump Boost III and up was a "step".** The first tick of such a jump rises 0.72 blocks, over the step limit. Sprint-jumps
+  were mostly spared by the bug above. The limit now has the player's jump in it.
+- **Four more honest moves the same bug had kept quiet** (a real client, watching only): falling through a cobweb or a sweet berry
+  bush with any corner of the body read as gliding (it is held by the block now, not by the column under its middle); so did a fall
+  that ends on one snow layer or slab and steps up onto the next in the same move, and a jump from the last bit of a block, which
+  ends beside it. Walking along the rim of a pool, held up by the rim, counted as walking on water. A landing inside a grace did
+  not end the flight, and the next jump was added to it.
 
 ### Verification for the sections above
 

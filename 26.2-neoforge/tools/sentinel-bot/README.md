@@ -9,6 +9,7 @@ raw protocol like a vanilla client. No real client is needed.
 | `server.py` | scratch server manager (setup, start, stop, rcon, logs, Sentinel TOML config), library and CLI |
 | `mcbot.py` | the `Bot` class, packet-id tables, codecs, `Physics`, tick driver, lag simulation |
 | `smoke_test.py` | end-to-end proof: 2 bots, honest movement, PvP hits, report |
+| `disguise_test.py` | looks at the server as a cheat client does: is Sentinel's name anywhere, and which anticheat do the pings look like? About a minute |
 | `selftest.py` | offline unit tests (codecs, physics numbers, lag/ordering semantics). No server needed, runs in about 2 s |
 | `server/` | the scratch server dir (gitignored); `libraries` is a symlink to an installed NeoForge server's libraries folder |
 

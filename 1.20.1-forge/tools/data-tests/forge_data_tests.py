@@ -21,7 +21,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
-from mc1201 import Bot, Server  # noqa: E402
+from mc1201 import Bot, Server, login_requests, server_list_mods  # noqa: E402
 
 ROOT = Path(os.environ.get("SENTINEL_FORGE_SERVER", "server"))
 rng = random.Random(7)
@@ -321,6 +321,38 @@ def session_swap(srv: Server) -> None:
         bt.close()
 
 
+def session_names(srv: Server) -> None:
+    """Where Forge names the server's mods to players: Sentinel must be nowhere, and everywhere with the hiding off."""
+    for hidden in (True, False):
+        if not hidden:
+            srv.stop()
+            cfg = srv.root / "config" / "sentinel-common.toml"
+            text = cfg.read_text()
+            assert text.count("hideFromPlayers = true") == 1
+            cfg.write_text(text.replace("hideFromPlayers = true", "hideFromPlayers = false"))
+            srv.start()
+        listed = server_list_mods()
+        login = login_requests()
+        srv.cmd("deop Looker", 0.5)  # an operator from an earlier run would see everything
+        b = Bot("Looker").connect()
+        mods, completed = b.ask("forge mods"), b.complete("/config showfile ")
+        commands = b.complete("/")
+        config, other = b.ask("config showfile sentinel COMMON"), b.ask("config showfile nosuchmod COMMON")
+        srv.cmd(f"op {b.name}", 0.5)
+        staff = b.ask("forge mods") if "status" in b.complete("/sentinel ") else "no completion of /sentinel"
+        b.close()
+        found = {"server list": b"sentinel" in listed, "login": b"sentinel" in login, "mod list": "sentinel" in mods,
+                 "completion": "sentinel" in completed, "config file": config.replace("sentinel", "nosuchmod") != other}
+        looked = b"forge" in listed and b"forge" in login and "forge" in mods and "forge" in completed and "nosuchmod" in other
+        what = "hidden" if hidden else "shown"
+        record(f"names_{what}", looked and set(found.values()) == {not hidden}, f"found in {[k for k, v in found.items() if v]}, forge in all: {looked}")
+        record(f"names_{what}_command", "op" in commands and "sentinel" not in commands, f"{len(commands)} commands suggested")
+        record(f"names_{what}_to_staff", "sentinel" in staff, staff[:60])
+        if hidden:
+            cfg = srv.root / "config" / "sentinel-common.toml"
+            print("  " + "; ".join(l.strip() for l in cfg.read_text().splitlines() if l.strip().startswith(("hideFromPlayers", "kickMessage"))))
+
+
 def main() -> int:
     jar = Path(sys.argv[1])
     for session in sys.argv[2:]:
@@ -336,7 +368,7 @@ def main() -> int:
         srv.start()
         try:
             {"limits": session_limits, "heavy": session_heavy, "signs": session_signs, "stall": session_stall,
-             "stall0": session_stall, "swap": session_swap}[session](srv)
+             "stall0": session_stall, "swap": session_swap, "names": session_names}[session](srv)
         except Exception as e:  # noqa: BLE001
             record(f"{session}_error", False, f"{type(e).__name__}: {e}")
         finally:

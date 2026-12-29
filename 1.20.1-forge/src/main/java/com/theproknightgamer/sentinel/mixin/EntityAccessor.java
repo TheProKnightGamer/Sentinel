@@ -2,7 +2,9 @@ package com.theproknightgamer.sentinel.mixin;
 
 import net.minecraft.core.BlockPos;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.phys.Vec3;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.gen.Accessor;
 import org.spongepowered.asm.mixin.gen.Invoker;
 
 /**
@@ -18,4 +20,8 @@ import org.spongepowered.asm.mixin.gen.Invoker;
 public interface EntityAccessor {
     @Invoker("getBlockPosBelowThatAffectsMyMovement")
     BlockPos sentinel$getBlockPosBelowThatAffectsMyMovement();
+
+    /** What the block the entity is in (a cobweb, a berry bush, powder snow, a modded one) scales its next move by; zero: none. */
+    @Accessor("stuckSpeedMultiplier")
+    Vec3 sentinel$stuckSpeed();
 }

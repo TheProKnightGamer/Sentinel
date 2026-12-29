@@ -154,15 +154,21 @@ public final class SaveWatch {
      * {@code 200 x} their save time (at least a minute), so joint saves cannot be used to stall the server.
      */
     public static boolean mayJointSave(UUID id) {
+        if (jointSaveMustWait(id)) return false;
+        LAST_JOINT_SAVE_MS.put(id, System.currentTimeMillis());
+        return true;
+    }
+
+    /** Whether a joint save of this player would be turned down now ({@link #mayJointSave}); asking changes nothing. */
+    static boolean jointSaveMustWait(UUID id) {
         long now = System.currentTimeMillis();
         Long lastNanos = LAST_SAVE_NANOS.get(id);
         if (AntiDupeConfig.watchSaves && lastNanos != null && lastNanos > HEAVY_SAVE_NANOS) {
             long waitMs = Math.max(60_000L, lastNanos / 1_000_000L * 200L);
             Long last = LAST_JOINT_SAVE_MS.get(id);
-            if (last != null && now - last < waitMs) return false;
+            return last != null && now - last < waitMs;
         }
-        LAST_JOINT_SAVE_MS.put(id, now);
-        return true;
+        return false;
     }
 
     public static void clearAll() {

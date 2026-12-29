@@ -18,6 +18,7 @@ import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.tags.FluidTags;
 import net.minecraft.util.Mth;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.Pose;
 import net.minecraft.world.entity.ai.attributes.Attributes;
 import net.minecraft.world.level.ClipContext;
 import net.minecraft.world.level.block.state.BlockState;
@@ -78,6 +79,8 @@ public final class WorldChecks {
                 d.recordPrediction(pos.asLong(), tick);
             } else {
                 d.digStartPos = pos.asLong();
+                d.digStartView = d.clickViewTick();
+                d.digStartKnown = d.viewTick();
                 d.digStartClientTick = Math.max(d.clientTicks, d.digStaleReady);
                 d.digStartProgress = loaded ? realProgress(p, pos) : 0.0f;
                 d.digStale = 0.0f;
@@ -231,7 +234,9 @@ public final class WorldChecks {
             long elapsed = d.clientTicks - d.digStartClientTick;
             if (d.digStale > 0.0f) expected = Math.max(1, Mth.ceil((1.0f - d.digStale) / perTick));
             if (elapsed < expected - 2) {
-                return Enforcer.handle(p, d, CheckId.FAST_BREAK, fmt("clientTicks=%d expected=%d", elapsed, expected - 1));
+                String what = fmt("clientTicks=%d expected=%d", elapsed, expected - 1);
+                if (!swappedInDig(p, d, pos, d.digStartView)) return Enforcer.handle(p, d, CheckId.FAST_BREAK, what);
+                if (!swappedInDig(p, d, pos, d.digStartKnown)) d.holdBack(CheckId.FAST_BREAK, what);
             }
             // The server's own dig goes on until it is done, so nothing is gained by an early stop, unless the next dig
             // could run beside it. A client makes no progress for five ticks after a dig.
@@ -249,6 +254,15 @@ public final class WorldChecks {
             return Enforcer.handle(p, d, CheckId.FAST_BREAK, fmt("elapsed=%d expected=%d", elapsed, expected));
         }
         return DropDecision.PASS;
+    }
+
+    /**
+     * Has somebody else changed the block since the client began to dig what it saw there? Then its dig was one of the old block, and
+     * how long that takes nobody knows any more. (The server's own dig still takes as long as the new block does.)
+     */
+    private static boolean swappedInDig(ServerPlayer p, PlayerData d, BlockPos pos, long view) {
+        return view != Long.MIN_VALUE && !BlockChanges.lastByHand(p.level(), pos, p.getId())
+                && BlockChanges.changedSince(p.level(), new AABB(pos).deflate(1.0e-3), view - 1);
     }
 
     public static DropDecision onUseItemOn(ServerPlayer p, PlayerData d, BlockHitResult hit, net.minecraft.world.InteractionHand hand,
@@ -314,6 +328,7 @@ public final class WorldChecks {
                 || !mayPlace(p, p.getItemInHand(hand), pos)) return;
         d.recordPrediction(into.asLong(), tick);
         d.noteRefused(into.asLong(), tick, row + 1, false);
+        d.noteRefusedSolid(item.getBlock().defaultBlockState().isSuffocating(p.level(), into));
     }
 
     /**
@@ -341,12 +356,15 @@ public final class WorldChecks {
             BlockPos beside = pos.relative(hit.getDirection());
             if (p.level().isLoaded(beside) && p.level().getBlockState(beside).canBeReplaced() && standsAt(p, item, beside)) {
                 d.noteRefused(beside.asLong(), tick, d.clickedGone || filled ? 0 : d.clickedRefused + 1, d.clickedGone || d.clickedFloor);
+                noteKind(p, d, item, beside);
+                if (inOwnBody(p, placed(p, d, item, hit, false), beside)) d.noteRefusedInside();
             }
             return;
         }
         // Placed against something the server really has: a click on air is not a placement anyone refused.
         if (clicked.isAir()) return;
-        if (!clicked.canBeReplaced()) {
+        boolean into = clicked.canBeReplaced();
+        if (!into) {
             pos = pos.relative(hit.getDirection());
             if (!p.level().isLoaded(pos) || !p.level().getBlockState(pos).canBeReplaced()) return;
         }
@@ -355,9 +373,50 @@ public final class WorldChecks {
         for (Entity e : p.level().getEntities(p, cell, e -> e.blocksBuilding && !e.isRemoved() && !e.isSpectator())) {
             if (seenOutside(d, e, cell, tick)) {
                 d.noteRefused(pos.asLong(), tick, 0, true);
+                noteKind(p, d, item, pos);
+                if (inOwnBody(p, placed(p, d, item, hit, into), pos)) d.noteRefusedInside();
                 return;
             }
         }
+    }
+
+    /**
+     * Would that block be in the player's own body? The client has crouched, or stood up, by the end of the tick of the key; the
+     * server does it in its own next tick.
+     */
+    private static boolean inOwnBody(ServerPlayer p, BlockState placed, BlockPos pos) {
+        AABB b = p.getBoundingBox();
+        double high = b.getYsize();
+        if (p.isShiftKeyDown()) {
+            high = Math.min(high, p.getDimensions(Pose.CROUCHING).height());
+        } else if (p.getPose() == Pose.CROUCHING) {
+            double up = p.getDimensions(Pose.STANDING).height();
+            if (p.level().noCollision(p, new AABB(b.minX, b.minY, b.minZ, b.maxX, b.minY + up, b.maxZ).deflate(1.0e-7))) high = up;
+        }
+        AABB body = new AABB(b.minX, b.minY, b.minZ, b.maxX, b.minY + high, b.maxZ).deflate(1.0e-5);
+        for (AABB part : placed.getCollisionShape(p.level(), pos).toAabbs()) if (part.move(pos).intersects(body)) return true;
+        return false;
+    }
+
+    /** The block as the client placed it: a trapdoor or a slab may lie over the head in the very cell the head is in. */
+    private static BlockState placed(ServerPlayer p, PlayerData d, net.minecraft.world.item.BlockItem item, BlockHitResult hit, boolean into) {
+        BlockState s = item.getBlock().getStateForPlacement(new Placing(p, d.clickedStack, hit, into));
+        return s == null ? item.getBlock().defaultBlockState() : s;
+    }
+
+    /** Where the client places it: the server may have nothing any more in the cell that was clicked. */
+    private static final class Placing extends net.minecraft.world.item.context.BlockPlaceContext {
+        Placing(ServerPlayer p, net.minecraft.world.item.ItemStack stack, BlockHitResult hit, boolean into) {
+            super(p, net.minecraft.world.InteractionHand.MAIN_HAND, stack, hit);
+            this.replaceClicked = into;
+        }
+    }
+
+    /** What the client bounces off, and slides on. */
+    private static void noteKind(ServerPlayer p, PlayerData d, net.minecraft.world.item.BlockItem item, BlockPos pos) {
+        BlockState s = item.getBlock().defaultBlockState();
+        d.noteRefusedKind(s.getBounceRestitution(p.level(), pos, p), s.getFriction(p.level(), pos, p));
+        d.noteRefusedSolid(s.isSuffocating(p.level(), pos));
     }
 
     /** Would the client place this at all? In adventure mode only on the blocks the item names. */
@@ -379,13 +438,19 @@ public final class WorldChecks {
 
     /** May the client have shown {@code e} out of {@code cell}, or not at all yet? If not, it refused the block itself. */
     private static boolean seenOutside(PlayerData d, Entity e, AABB cell, long tick) {
-        long acked = d.viewTick();
-        if (acked == Long.MIN_VALUE) return true;
-        long from = EntityHistory.windowStart(e, d.viewClientTicksAgo(3));
+        long known = d.viewTick(), silent = d.clickViewTick(), ago = d.viewClientTicksAgo(3);
+        if (known == Long.MIN_VALUE || seenOutside(d, e, cell, tick, known, ago)) return true;
+        if (silent >= known || !seenOutside(d, e, cell, tick, silent, Math.min(ago, silent - 3))) return false;
+        d.useSilence();
+        return true;
+    }
+
+    private static boolean seenOutside(PlayerData d, Entity e, AABB cell, long tick, long acked, long ago) {
+        long from = EntityHistory.windowStart(e, ago);
         if (e.tickCount <= tick - acked + 1) return true; // it only just appeared
         boolean[] outside = {false};
         double half = e.getBbWidth() * 0.5, height = e.getBbHeight();
-        return !EntityHistory.visitPositions(e, from, EntityHistory.windowEnd(acked, tick), (x, y, z) ->
+        return !EntityHistory.visitPositions(e, from, EntityHistory.windowEnd(d.tx, acked, tick), (x, y, z) ->
                 outside[0] |= !cell.intersects(x - half, y, z - half, x + half, y + height, z + half)) || outside[0];
     }
 
@@ -398,13 +463,16 @@ public final class WorldChecks {
         boolean uncertain = uncertain(p, d, pos);
         VoxelShape outline = p.level().isLoaded(pos)
                 ? p.level().getBlockState(pos).getShape(p.level(), pos, CollisionContext.of(p)) : Shapes.block();
-        if (outline.isEmpty() && !uncertain) {
+        boolean silent = uncertain && !changedSince(p, pos, d.viewTick()) && !d.predictionUnresolved(pos.asLong());
+        if (outline.isEmpty() && (!uncertain || silent)) {
             // The vanilla pick only ever returns a block whose outline it hit, so a click on a cell with no outline
             // at all (air, a light block without a light in hand, ...) came from a client choosing the cell itself:
             // AirPlace, or a Nuker sweeping blocks it can't see.
             CheckId id = kind == AIM_DIG ? CheckId.GHOST_HAND : CheckId.SCAFFOLD;
-            dec = dec.or(Enforcer.handle(p, d, id, fmt("%s empty cell %s (%s)", kind == AIM_DIG ? "dig" : "place",
-                    pos.toShortString(), BuiltInRegistries.BLOCK.getKey(p.level().getBlockState(pos).getBlock()).getPath())));
+            String what = fmt("%s empty cell %s (%s)", kind == AIM_DIG ? "dig" : "place",
+                    pos.toShortString(), BuiltInRegistries.BLOCK.getKey(p.level().getBlockState(pos).getBlock()).getPath());
+            if (silent) d.holdBack(id, what);
+            else dec = dec.or(Enforcer.handle(p, d, id, what));
         }
         Eyes eyes = Eyes.forPick(p, d, tick, awaitingTeleport);
         if (eyes == null) return dec;
@@ -440,10 +508,20 @@ public final class WorldChecks {
 
     /** A real change to the cell (or piston activity at it) that the client may not have heard about yet. */
     private static boolean changedSinceAck(ServerPlayer p, PlayerData d, BlockPos pos) {
-        long acked = d.viewTick();
+        long known = d.viewTick(), silent = d.clickViewTick();
+        if (changedSince(p, pos, known)) return true;
+        if (silent >= known || !changedSince(p, pos, silent)) return false;
+        d.useSilence();
+        return true;
+    }
+
+    private static boolean changedSince(ServerPlayer p, BlockPos pos, long acked) {
+        return changedSince(p, new AABB(pos).deflate(1.0e-3), acked); // this cell alone: a box that ends on a border counts the next one too
+    }
+
+    private static boolean changedSince(ServerPlayer p, AABB box, long acked) {
         long since = acked == Long.MIN_VALUE ? Long.MIN_VALUE : acked - 1;
-        AABB cell = new AABB(pos).deflate(1.0e-3); // this cell alone: a box that ends on a border counts the next one too
-        return BlockChanges.changedSince(p.level(), cell, since) || BlockChanges.pistonSince(p.level(), cell, since);
+        return BlockChanges.changedSince(p.level(), box, since) || BlockChanges.pistonSince(p.level(), box, since);
     }
 
     /**
@@ -515,18 +593,42 @@ public final class WorldChecks {
         return fmt("%s notLooking %.0fdeg block=%s", aim.entityId() == AIM_DIG ? "dig" : "place", angle, pos.toShortString());
     }
 
+    /** How deep a look may cut into a block on its way and still have gone past it, along its edge. */
+    private static final double EDGE = 0.01;
+    private static final int MAX_EDGES = 3;
+
+    /**
+     * Where a look that only runs along an edge of the block it has met is past it, or null if it goes into that. (Between two blocks
+     * that touch at a corner, from the middle of the way at 45 degrees, the last digit decides which side of the edge it is on.)
+     */
+    private static Vec3 pastEdge(ServerPlayer p, BlockHitResult met, Vec3 along) {
+        BlockPos at = met.getBlockPos();
+        Vec3 in = met.getLocation(), beyond = in.add(along.scale(2.0));
+        BlockHitResult back = p.level().getBlockState(at).getShape(p.level(), at, CollisionContext.of(p)).clip(beyond, in.subtract(along.scale(EDGE)), at);
+        double deep = back == null ? 0.0 : back.getLocation().subtract(in).dot(along);
+        return deep < EDGE ? in.add(along.scale(Math.max(0.0, deep) + 1.0e-4)) : null;
+    }
+
     /** Is there another block in front of the one aimed at, on the way from {@code eye} to where the look enters it? */
     private static String behindWall(ServerPlayer p, PlayerData d, PlayerData.PendingAim aim, BlockPos pos, Vec3 eye, Vec3 entry, double dist) {
-        BlockHitResult first = p.level().clip(new ClipContext(eye, entry, ClipContext.Block.OUTLINE, ClipContext.Fluid.NONE, p));
-        if (first.getType() != HitResult.Type.BLOCK || first.getBlockPos().equals(pos)
-                || first.getLocation().distanceTo(eye) >= dist - 0.01) return null;
-        long acked = d.viewTick();
-        long since = acked == Long.MIN_VALUE ? Long.MIN_VALUE : acked - 1;
+        Vec3 from = eye, along = entry.subtract(eye).normalize();
+        BlockHitResult first = null;
+        for (int edges = 0; edges <= MAX_EDGES; edges++) {
+            first = p.level().clip(new ClipContext(from, entry, ClipContext.Block.OUTLINE, ClipContext.Fluid.NONE, p));
+            if (first.getType() != HitResult.Type.BLOCK || first.getBlockPos().equals(pos)
+                    || first.getLocation().distanceTo(eye) >= dist - 0.01) return null;
+            Vec3 out = pastEdge(p, first, along);
+            if (out == null) break;
+            from = out;
+        }
+        long known = d.viewTick(), silent = d.clickViewTick();
         AABB path = new AABB(eye, entry).inflate(0.5);
-        if (BlockChanges.changedSince(p.level(), path, since) || BlockChanges.pistonSince(p.level(), path, since)
-                || d.predictionUnresolved(first.getBlockPos().asLong())) return null;
-        return fmt("%s throughWall block=%s behind=%s", aim.entityId() == AIM_DIG ? "dig" : "place",
-                pos.toShortString(), first.getBlockPos().toShortString());
+        if (changedSince(p, path, known) || d.predictionUnresolved(first.getBlockPos().asLong())) return null;
+        boolean dig = aim.entityId() == AIM_DIG;
+        String what = fmt("%s throughWall block=%s behind=%s", dig ? "dig" : "place", pos.toShortString(), first.getBlockPos().toShortString());
+        if (silent >= known || !changedSince(p, path, silent)) return what;
+        d.holdBack(dig ? CheckId.GHOST_HAND : CheckId.SCAFFOLD, what);
+        return null;
     }
 
     private static String fmt(String f, Object... a) {

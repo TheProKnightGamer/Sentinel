@@ -1,6 +1,7 @@
 package com.theproknightgamer.sentinel;
 
 import com.theproknightgamer.sentinel.data.CheckId;
+import com.theproknightgamer.sentinel.disguise.PingPattern;
 import com.theproknightgamer.sentinel.enforce.Mode;
 import net.neoforged.neoforge.common.ModConfigSpec;
 
@@ -43,6 +44,10 @@ public final class Config {
     private static final ModConfigSpec.IntValue ALERT_PERMISSION_LEVEL;
     private static final ModConfigSpec.BooleanValue ACTION_AT_THRESHOLD;
     private static final ModConfigSpec.BooleanValue LOG_DETECTIONS;
+
+    private static final ModConfigSpec.EnumValue<PingPattern> PING_PATTERN;
+    private static final ModConfigSpec.BooleanValue HIDE_FROM_PLAYERS;
+    private static final ModConfigSpec.ConfigValue<String> KICK_MESSAGE;
 
     private static final ModConfigSpec.BooleanValue BYPASS_OPS;
     private static final ModConfigSpec.IntValue OP_BYPASS_LEVEL;
@@ -96,6 +101,9 @@ public final class Config {
     private static volatile int cAlertPerm = 2;
     private static volatile boolean cActionAtThreshold = true;
     private static volatile boolean cLogDetections = false;
+    private static volatile PingPattern cPingPattern = PingPattern.AUTO;
+    private static volatile boolean cHideFromPlayers = true;
+    private static volatile String cKickMessage = "";
     private static volatile boolean cBypassOps = true;
     private static volatile int cOpLevel = 2;
     private static volatile boolean cBypassHost = true;
@@ -135,6 +143,24 @@ public final class Config {
         LOG_DETECTIONS = b.comment("Log every single detection to the server log with its violation level, not just the ones that",
                         "reach a threshold. For tuning and for checking a report about a specific player; noisy otherwise.")
                 .define("logDetections", false);
+        b.pop();
+
+        b.comment("What players can learn about the anticheat. A cheat client that knows which one a server runs picks the",
+                "bypasses written for it. Staff (who may use /sentinel) and the log see everything as it is.").push("disguise");
+        PING_PATTERN = b.comment("Which anticheat the ids of Sentinel's pings look like; cheat clients name the anticheat by them.",
+                        "  AUTO - one of those below, picked at random once and kept in sentinel/disguise.txt",
+                        "  GRIM, VULCAN, MATRIX, INTAVE, KARHU, VERUS, POLAR - that one",
+                        "  OFF  - a numbering of Sentinel's own, the same on every server",
+                        "Use OFF if another anticheat, or anything else that writes pings to the connection by itself, runs on this",
+                        "server or on a proxy in front of it: the ids can then be the same, and players be reported for it.",
+                        "Applies to players who join after a change.")
+                .defineEnum("pings", PingPattern.AUTO);
+        HIDE_FROM_PLAYERS = b.comment("Leave Sentinel out where the server names its mods to players: while they join, in the mod list",
+                        "command and in the config file command.")
+                .define("hideFromPlayers", true);
+        KICK_MESSAGE = b.comment("What a kicked player is told. Empty: what vanilla's /kick says (\"Kicked by an operator\").",
+                        "{check} stands for the name of the check, which also tells a cheater what to change.")
+                .define("kickMessage", "");
         b.pop();
 
         b.comment("Players Sentinel never checks.").push("bypass");
@@ -317,6 +343,9 @@ public final class Config {
         cAlertPerm = ALERT_PERMISSION_LEVEL.get();
         cActionAtThreshold = ACTION_AT_THRESHOLD.get();
         cLogDetections = LOG_DETECTIONS.get();
+        cPingPattern = PING_PATTERN.get();
+        cHideFromPlayers = HIDE_FROM_PLAYERS.get();
+        cKickMessage = KICK_MESSAGE.get();
         cBypassOps = BYPASS_OPS.get();
         cOpLevel = OP_BYPASS_LEVEL.get();
         cBypassHost = BYPASS_HOST.get();
@@ -388,6 +417,9 @@ public final class Config {
     public static int alertPermissionLevel() { return cAlertPerm; }
     public static boolean actionOnlyAtThreshold() { return cActionAtThreshold; }
     public static boolean logDetections() { return cLogDetections; }
+    public static PingPattern pingPattern() { return cPingPattern; }
+    public static boolean hideFromPlayers() { return cHideFromPlayers; }
+    public static String kickMessage() { return cKickMessage; }
     public static boolean bypassOps() { return cBypassOps; }
     public static int opBypassLevel() { return cOpLevel; }
     public static boolean bypassHost() { return cBypassHost; }

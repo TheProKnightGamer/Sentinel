@@ -68,6 +68,8 @@ public final class MovementChecks {
             if (haveDelta) {
                 d.lastDeltaY = dy;
                 d.lastHoriz = horiz; // keep the momentum baseline fresh so post-grace transitions are clean
+                // A landing in the grace ends the flight: carried on, the next jump's impulse counted as speed added in mid-air.
+                if (hasGroundSupport(p) || touchedDown(p)) d.resetAirState();
             }
             remember(d, x, y, z, yaw, pitch, onGroundClaim, now);
             if (dec.dropped()) d.moveBuffer.markLastDropped(dec.causeOrdinal());
@@ -99,7 +101,7 @@ public final class MovementChecks {
             boolean physicsSafe = !stuck && !d.inStuckGrace(tick, STUCK_GRACE_TICKS);
             if (physicsSafe) {
                 dec = dec.or(speed(p, d, horiz, onGroundClaim, groundSupport));
-                dec = dec.or(fly(p, d, dy, groundSupport));
+                dec = dec.or(fly(p, d, dx, dy, dz, groundSupport));
                 dec = dec.or(step(p, d, dy, horiz, groundSupport));
                 dec = dec.or(groundAndFall(p, d, onGroundClaim, groundSupport));
                 fallVerdict(p, d, onGroundClaim, x - p.getX(), y - p.getY(), z - p.getZ(), tick);
@@ -303,8 +305,7 @@ public final class MovementChecks {
             if (d.speedViol > 0 && !exempt) d.speedViol--;
         }
         if (!exempt && !nearVerticalModifier(p)) {
-            double jump = 0.42 + (p.hasEffect(MobEffects.JUMP) ? 0.1 * (p.getEffect(MobEffects.JUMP).getAmplifier() + 1) : 0.0);
-            double rise = Math.max(Math.max(jump, p.getStepHeight()), Math.max(0.0, d.lastDeltaY));
+            double rise = Math.max(Math.max(jumpRise(p), p.getStepHeight()), Math.max(0.0, d.lastDeltaY));
             if (dy > rise + EMBEDDED_RISE_TOLERANCE) {
                 dec = dec.or(Enforcer.handle(p, d, CheckId.FLY, fmt("embedded rise dy=%.3f max=%.3f", dy, rise)));
             }
@@ -424,10 +425,10 @@ public final class MovementChecks {
      * obeys gravity exactly to the apex and back, so however high it throws the player and however close to a
      * wall, it contributes nothing to any of the three.
      */
-    private static DropDecision fly(ServerPlayer p, PlayerData d, double dy, boolean groundSupport) {
-        boolean airborne = !groundSupport && !p.isInWater() && !p.isInLava() && !p.onClimbable()
+    private static DropDecision fly(ServerPlayer p, PlayerData d, double dx, double dy, double dz, boolean groundSupport) {
+        boolean airborne = !groundSupport && !touchedDown(p) && !p.isInWater() && !p.isInLava() && !p.onClimbable()
                 && !p.isFallFlying() && !p.isInPowderSnow;
-        if (!airborne) {
+        if (!airborne || steppedOnLanding(p, d, dx, dy, dz)) {
             d.resetAirState();
             return DropDecision.PASS;
         }
@@ -486,6 +487,21 @@ public final class MovementChecks {
     }
 
     /**
+     * A fall that ends on one block and steps up onto the next in the same move, as the game allows (Entity.collide steps from
+     * a landing too): snow layers, slabs, stairs. It rises in what still looks like mid-air, for the support is the one
+     * before the move. Only with ground both under the fall and under where the step ends.
+     */
+    private static boolean steppedOnLanding(ServerPlayer p, PlayerData d, double dx, double dy, double dz) {
+        if (dy <= 0.0 || dy > p.getStepHeight()) return false;
+        double fall = (d.lastDeltaY - (p.hasEffect(MobEffects.SLOW_FALLING) ? SLOW_FALL_GRAVITY : GRAVITY)) * DRAG;
+        if (fall >= 0.0) return false;
+        AABB box = p.getBoundingBox();
+        AABB end = box.move(dx, dy, dz);
+        return !noBlockCollision(p.level(), p, new AABB(box.minX, box.minY + fall - GROUND_PROBE, box.minZ, box.maxX, box.minY, box.maxZ))
+                && !noBlockCollision(p.level(), p, new AABB(end.minX, end.minY - GROUND_PROBE, end.minZ, end.maxX, end.minY, end.maxZ));
+    }
+
+    /**
      * True when the player's occupied column contains a block that legitimately overrides gravity with a
      * vertical motion the per-tick model cannot predict. Cobweb encloses the player; a honey block on an
      * adjacent face produces a slow wall-slide; a bounce source (slime, bed) reverses vertical velocity in a
@@ -508,6 +524,14 @@ public final class MovementChecks {
         AABB box = p.getBoundingBox();
         AABB slab = new AABB(box.minX, box.minY - GROUND_PROBE, box.minZ, box.maxX, box.minY, box.maxZ);
         return !p.level().noCollision(p, slab);
+    }
+
+    /**
+     * The last move came down on something, by the server's own run of it. A move goes down first and sideways after, so
+     * one that lands on the last bit of a block can end beside it: nothing underfoot any more, and a jump from there is legal.
+     */
+    private static boolean touchedDown(ServerPlayer p) {
+        return p.verticalCollisionBelow;
     }
 
     /**
@@ -561,6 +585,9 @@ public final class MovementChecks {
     }
 
     private static boolean nearVerticalModifier(ServerPlayer p) {
+        // Held by a block it is in, with any corner of the body: a cobweb or a berry bush lets go of each tick's speed, so the
+        // descent is slow and even. The column under the middle of the body alone missed whoever hung on the side of one.
+        if (((EntityAccessor) p).sentinel$stuckSpeed().lengthSqr() > 1.0E-7) return true;
         BlockPos base = p.blockPosition();
         if (p.level().getBlockState(base).is(Blocks.COBWEB)
                 || p.level().getBlockState(base.above()).is(Blocks.COBWEB)) {
@@ -586,13 +613,18 @@ public final class MovementChecks {
         return s.is(Blocks.SLIME_BLOCK) || s.is(Blocks.HONEY_BLOCK) || s.is(BlockTags.BEDS);
     }
 
+    /** What the first tick of a jump rises, Jump Boost in it. */
+    private static double jumpRise(ServerPlayer p) {
+        return 0.42 + (p.hasEffect(MobEffects.JUMP) ? 0.1 * (p.getEffect(MobEffects.JUMP).getAmplifier() + 1) : 0.0);
+    }
+
     private static DropDecision step(ServerPlayer p, PlayerData d, double dy, double horiz, boolean groundSupport) {
-        // Ended supported (real, not the claim) having risen this tick while moving: a walk-up. Jumping lifts
-        // you off the ground (unsupported) and lands descending, so legit jumps are excluded by groundSupport.
+        // Supported (real, not the claim) and risen this tick while moving: a walk-up, or the first tick of a jump, for
+        // the support is the one before the move. A jump rises 0.42, more with Jump Boost: 0.72 at level III, over any step.
         if (groundSupport && dy > 0 && horiz > 0.08) {
             // 1.20.1 has no STEP_HEIGHT attribute; the per-entity step height is Entity#getStepHeight()
             // (Forge's accessor for maxUpStep), which is what vanilla movement resolution itself uses.
-            double stepHeight = p.getStepHeight();
+            double stepHeight = Math.max(p.getStepHeight(), jumpRise(p));
             if (dy > stepHeight + 0.06) {
                 // Probed only once a tick already looks like an over-tall step, to keep the block lookups off
                 // the common path: a bounce lifts the player off a slime block or bed faster than any step
@@ -690,7 +722,8 @@ public final class MovementChecks {
             BlockState s = MovementMath.blockBelow(p);
             // Must be an actual liquid block, not a waterlogged solid (slab/stairs/fence/coral): walking across
             // those is legitimate and their fluid state is non-empty, which the old check flagged as Jesus.
-            if (s.getBlock() instanceof LiquidBlock && horiz > 0.18) {
+            // Nor is it with one foot on the rim: the block is the one under the middle of the body.
+            if (s.getBlock() instanceof LiquidBlock && horiz > 0.18 && !hasGroundSupport(p)) {
                 return Enforcer.handle(p, d, CheckId.JESUS, fmt("onLiquid horiz=%.3f", horiz));
             }
         }

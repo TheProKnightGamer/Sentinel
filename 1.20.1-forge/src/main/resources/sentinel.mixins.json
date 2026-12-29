@@ -7,12 +7,16 @@
   "mixins": [
     "EntityAccessor",
     "LivingEntityInvoker",
+    "ModDataMessageMixin",
+    "ModIdArgumentMixin",
+    "ModListMessageMixin",
     "PlayerHeldItemAccessor",
     "ExplosionMixin",
     "ServerEntityMixin",
     "ServerGamePacketListenerImplMixin",
     "ServerPlayerFallMixin",
-    "ServerPlayerGameModeMixin"
+    "ServerPlayerGameModeMixin",
+    "ServerStatusPingMixin"
   ],
   "client": [],
   "injectors": {

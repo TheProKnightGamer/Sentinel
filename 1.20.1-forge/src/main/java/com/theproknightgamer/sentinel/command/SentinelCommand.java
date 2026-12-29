@@ -6,6 +6,9 @@ import com.mojang.brigadier.arguments.StringArgumentType;
 import com.mojang.brigadier.builder.LiteralArgumentBuilder;
 import com.mojang.brigadier.context.CommandContext;
 import com.mojang.brigadier.exceptions.CommandSyntaxException;
+import com.mojang.brigadier.suggestion.Suggestions;
+import com.mojang.brigadier.suggestion.SuggestionsBuilder;
+import com.mojang.brigadier.tree.LiteralCommandNode;
 import com.theproknightgamer.sentinel.Config;
 import com.theproknightgamer.sentinel.data.CheckId;
 import com.theproknightgamer.sentinel.data.PlayerData;
@@ -27,6 +30,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 
 /** {@code /sentinel ...} — runtime control. Requires permission level 2 (gamemasters/op). */
 public final class SentinelCommand {
@@ -107,7 +111,23 @@ public final class SentinelCommand {
                 .then(Commands.argument("count", IntegerArgumentType.integer(1, 100))
                         .executes(ctx -> showTop(ctx, IntegerArgumentType.getInteger(ctx, "count")))));
 
-        dispatcher.register(root);
+        dispatcher.getRoot().addChild(unseen(root.build()));
+    }
+
+    /**
+     * Asked to complete "/", the server answers every player with all of its commands, also those the player may not use
+     * (Brigadier asks each node without looking at its requirement). This one stays out of that.
+     */
+    private static LiteralCommandNode<CommandSourceStack> unseen(LiteralCommandNode<CommandSourceStack> node) {
+        LiteralCommandNode<CommandSourceStack> copy = new LiteralCommandNode<>(node.getLiteral(), node.getCommand(),
+                node.getRequirement(), node.getRedirect(), node.getRedirectModifier(), node.isFork()) {
+            @Override
+            public CompletableFuture<Suggestions> listSuggestions(CommandContext<CommandSourceStack> ctx, SuggestionsBuilder builder) {
+                return canUse(ctx.getSource()) ? super.listSuggestions(ctx, builder) : Suggestions.empty();
+            }
+        };
+        node.getChildren().forEach(copy::addChild);
+        return copy;
     }
 
     /** What is running, in what mode, and whether anything inside Sentinel has been failing. */

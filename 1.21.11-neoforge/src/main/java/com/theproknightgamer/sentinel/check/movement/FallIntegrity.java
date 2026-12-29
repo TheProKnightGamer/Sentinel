@@ -4,7 +4,9 @@ import com.theproknightgamer.sentinel.Config;
 import com.theproknightgamer.sentinel.data.PlayerData;
 import com.theproknightgamer.sentinel.data.PlayerDataRegistry;
 import com.theproknightgamer.sentinel.util.Guard;
+import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.level.block.state.BlockState;
 
 /**
  * The server's own reading of a player's fall. Vanilla takes both halves of it from the client: fall distance grows
@@ -131,6 +133,20 @@ public final class FallIntegrity {
         } catch (Throwable t) {
             Guard.report("fall after", t);
         }
+    }
+
+    /**
+     * The player jumps off a floor it came down on in moves that a teleport made the server ignore. Vanilla knows nothing of that landing,
+     * and forgets the fall with the jump: it ended down there, and hurts as much as it would have.
+     */
+    static void jumpedOffLentFloor(ServerPlayer p, PlayerData d) {
+        if (judged(p) == null || Double.isNaN(d.lentY) || p.fallDistance <= 0.0) return;
+        if (!d.lentSoft) {
+            BlockPos below = BlockPos.containing(d.lentX, d.lentY - 0.2, d.lentZ);
+            BlockState on = p.level().getBlockState(below);
+            on.getBlock().fallOn(p.level(), on, below, p, p.fallDistance + Math.max(0.0, p.getY() - d.lentY));
+        }
+        p.resetFallDistance();
     }
 
     // ---- Attacks ----

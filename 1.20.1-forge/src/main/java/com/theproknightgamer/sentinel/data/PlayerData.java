@@ -105,6 +105,8 @@ public final class PlayerData {
      *  velocity rather than its absolute size — see {@code SampleBridge#onServerVelocitySample}, where that
      *  distinction is what stops flowing water from conferring a permanent exemption. Server thread only. */
     public Vec3 lastServerVelocity;
+    /** Sideways speed the player's own jumps have added to it since then ({@code jumpFromGround}); null: no jump. */
+    public Vec3 ownJump;
 
     // Vehicle movement scratch (server thread only) — fed by the move-vehicle packet, not the player one.
     /** Previous vehicle-move packet's vertical delta, the baseline for the vehicle gravity model. */

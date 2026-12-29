@@ -79,6 +79,8 @@ class Bot:
         self.lock = threading.Lock()
         self.joined = threading.Event()
         self._batch: list[bytes] | None = None
+        self.said: list[str] = []
+        self.suggested: list[str] = []
 
     # ---------------------------------------------------------------- wire
     def _send(self, pid: int, payload: bytes = b"") -> None:
@@ -202,6 +204,19 @@ class Bot:
             self._send(SB["ServerboundAcceptTeleportationPacket"], varint(tp))
             self._send(SB["ServerboundMovePlayerPacket.PosRot"], struct.pack(">dddff", x, y, z, yaw, pitch) + mc_bool(True))
             self.joined.set()
+        elif name == "ClientboundSystemChatPacket":
+            n, i = read_varint(p)
+            self.said.append(p[i:i + n].decode("utf-8", "replace"))
+        elif name == "ClientboundCommandSuggestionsPacket":
+            i = 0
+            for _ in range(4):  # id, start, length, how many
+                n, i = read_varint(p, i)
+            for _ in range(n):
+                size, i = read_varint(p, i)
+                self.suggested.append(p[i:i + size].decode("utf-8", "replace"))
+                i += size + 1
+                if p[i - 1]:
+                    break  # a tooltip: no mod id has one
         elif name == "ClientboundDisconnectPacket":
             n, i = read_varint(p)
             self.disconnect_reason = p[i:i + n].decode("utf-8", "replace")
@@ -228,6 +243,21 @@ class Bot:
         self._send(SB["ServerboundInteractPacket"], varint(entity_id) + varint(1) + mc_bool(False))
         self._send(SB["ServerboundSwingPacket"], varint(0))
 
+    def ask(self, command: str, wait: float = 1.0) -> str:
+        """Run a command, and what the server says to it."""
+        self.said.clear()
+        self._send(SB["ServerboundChatCommandPacket"], mc_string(command) + struct.pack(">qq", int(time.time() * 1000), 0)
+                   + varint(0) + varint(0) + b"\x00\x00\x00")
+        time.sleep(wait)
+        return " ".join(self.said)
+
+    def complete(self, text: str, wait: float = 1.0) -> list[str]:
+        """What the server suggests to complete a command with."""
+        self.suggested.clear()
+        self._send(SB["ServerboundCommandSuggestionPacket"], varint(1) + mc_string(text))
+        time.sleep(wait)
+        return list(self.suggested)
+
     def respawn(self) -> None:
         self._send(SB["ServerboundClientCommandPacket"], varint(0))
 
@@ -240,6 +270,57 @@ class Bot:
 
     def biggest(self, *names: str) -> dict[str, int]:
         return {n: self.max_size.get(n, 0) for n in names}
+
+
+def _hello(port: int, state: int, host: str = "localhost") -> socket.socket:
+    sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+    body = b"\x00" + varint(763) + mc_string(host) + struct.pack(">H", port) + varint(state)
+    sock.sendall(varint(len(body)) + body)
+    return sock
+
+
+def server_list_mods(port: int = 25611) -> bytes:
+    """The mods Forge names to anyone who has the server in their list (ServerStatusPing.decodeOptimized)."""
+    with _hello(port, 1) as sock:
+        sock.sendall(b"\x01\x00")
+        data = b""
+        while True:
+            data += sock.recv(65536)
+            n, i = read_varint(data + b"\x00" * 5)
+            if len(data) >= n + i:
+                break
+    _, i = read_varint(data, i)
+    n, i = read_varint(data, i)
+    packed = json.loads(data[i:i + n])["forgeData"]["d"]
+    bits = sum((ord(c) & 0x7FFF) << 15 * k for k, c in enumerate(packed[2:]))
+    return bits.to_bytes(len(packed) * 2, "little")[:ord(packed[0]) | ord(packed[1]) << 15]
+
+
+def login_requests(port: int = 25611) -> bytes:
+    """What the server asks a client with Forge while it logs in, up to the first thing that needs an answer."""
+    data = b""
+    with _hello(port, 2, "localhost\0FML3\0") as sock:
+        body = b"\x00" + mc_string("Forger") + mc_bool(False)
+        sock.sendall(varint(len(body)) + body)
+        sock.settimeout(2)
+        try:
+            while chunk := sock.recv(65536):
+                data += chunk
+        except TimeoutError:
+            pass
+    # Frames, each perhaps compressed: unpack what can be.
+    out, i, threshold = b"", 0, -1
+    while i < len(data):
+        n, j = read_varint(data, i)
+        frame = data[j:j + n]
+        i = j + n
+        if threshold >= 0:
+            size, k = read_varint(frame)
+            frame = zlib.decompress(frame[k:]) if size else frame[k:]
+        if frame[:1] == b"\x03":
+            threshold, _ = read_varint(frame, 1)
+        out += frame
+    return out
 
 
 class Server:

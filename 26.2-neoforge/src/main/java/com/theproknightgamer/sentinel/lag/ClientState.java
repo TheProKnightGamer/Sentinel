@@ -35,20 +35,28 @@ public final class ClientState {
         public final boolean add;
         /** Client tick at which this update first became "in flight" (its previous ping acknowledged), or MIN. */
         public long uncertainFromClientTick = Long.MIN_VALUE;
+        /** The same in the server's ticks, when it was last offered, and for how many ticks in which the client was heard. */
+        long uncertainFromTick, offeredTick, offeredClientTick, offeredFor;
         /** It went past a move nothing judged (a grace window, an exemption): not judged, for a reason of the
          *  server's own, not the client's. */
         public boolean exempted;
+        /** The client had it while it was waiting for a teleport: the moves it took it in were ignored. */
+        public boolean unwatched;
         /** It was in flight during an earlier move without being matched: the client may have applied it then. */
         public boolean seenUncertain;
         /** Client tick of the first such move, or MIN: the earliest tick the client may have applied it on. */
         public long ambiguousFromClientTick = Long.MIN_VALUE;
         /** One of them was made in the open: not in a web or another block that takes the push away with everything else. */
         public boolean seenFree;
+        /** One of them was what this push gives, whatever else it could be: the client may well have had it then. */
+        public boolean shown;
         /** The least speed along the push a legitimate player could have left one tick after applying it on that
          *  move — worked out there, from that move's own ground, input, attack slowdown and drag. NaN = unknown. */
         public double leastIfEarlier = Double.NaN;
         /** Exact enough to judge anti-knockback against (false for pushes the client computes from its own view). */
         public boolean judge = true;
+        /** The player was not heard of from before this was sent until that ping: it may have got there no earlier (see {@link #heldUntil}). */
+        public long heldTo = Long.MIN_VALUE;
 
         public Velocity(long bindSeq, double x, double y, double z, boolean add) {
             this.bindSeq = bindSeq;
@@ -108,6 +116,8 @@ public final class ClientState {
      * keep the update's allowance available gets nothing after it.
      */
     private static final int UNCERTAIN_MAX_CLIENT_TICKS = 10;
+    /** And at the very most this many of the server's, however the client's ticks come in. */
+    private static final int UNCERTAIN_MAX_TICKS = 30;
 
     private final ArrayDeque<Velocity> pendingVelocity = new ArrayDeque<>();
 
@@ -154,20 +164,29 @@ public final class ClientState {
      * crystals are two of each), and they are separate packets: a client tick can fall between any two of them, so
      * the client may have applied the first few and not the rest.
      * An added one, or one a move could not rule out (or that went past a move nothing judged), is offered for at
-     * most {@link #UNCERTAIN_MAX_CLIENT_TICKS} client ticks; a replacing one every move has ruled out stays offered.
+     * most {@link #UNCERTAIN_MAX_CLIENT_TICKS} client ticks (those that come all at once after a stall count as one:
+     * what was on its way then still is); a replacing one every move has ruled out stays offered.
      */
-    public List<Velocity> uncertainUpdates(long ackedSeq, long clientTicks) {
+    public List<Velocity> uncertainUpdates(long ackedSeq, long clientTicks, long tick) {
         List<Velocity> out = new ArrayList<>(4);
         for (Velocity v : pendingVelocity) {
             if (v.bindSeq <= ackedSeq) continue;
             if (v.bindSeq > ackedSeq + 1) break;
-            if (v.uncertainFromClientTick == Long.MIN_VALUE) v.uncertainFromClientTick = clientTicks;
+            if (v.uncertainFromClientTick == Long.MIN_VALUE) {
+                v.uncertainFromClientTick = clientTicks;
+                v.uncertainFromTick = v.offeredTick = tick;
+                v.offeredClientTick = clientTicks;
+            }
+            v.offeredFor += Math.min(clientTicks - v.offeredClientTick, tick - v.offeredTick);
+            v.offeredClientTick = clientTicks;
+            v.offeredTick = tick;
             // A velocity that replaces the client's (a hit's knockback) which every move it was offered on so far
             // clearly had not applied (none ambiguous, none unjudged): there is nothing to be unsure about, so it
             // stays offered until a move takes it or its ping is answered. Dropping it from judgement here let a
             // client sit on one pong for half a second and take no knockback at all, every hit. Added velocities
             // (explosions, wind charges) keep the limit.
-            if (clientTicks - v.uncertainFromClientTick > UNCERTAIN_MAX_CLIENT_TICKS && (v.seenUncertain || v.add)) {
+            if ((v.offeredFor > UNCERTAIN_MAX_CLIENT_TICKS || tick - v.uncertainFromTick > UNCERTAIN_MAX_TICKS)
+                    && clientTicks - v.uncertainFromClientTick > UNCERTAIN_MAX_CLIENT_TICKS && (v.seenUncertain || v.add)) {
                 // No longer offered, and from here on nothing watches for it: when it was applied can't be known.
                 v.seenUncertain = true;
                 v.judge = false;
@@ -191,6 +210,11 @@ public final class ClientState {
                 v.exempted = true;
             }
         }
+    }
+
+    /** The moves of this tick were ignored, and with them what the client did with the updates bound at or before {@code seq}. */
+    public void unwatched(long seq) {
+        for (Velocity v : pendingVelocity) if (v.bindSeq <= seq) v.unwatched = true;
     }
 
     /** Drop every update bound to a ping at or before {@code seq}: the model has now accounted for it. */
@@ -223,6 +247,55 @@ public final class ClientState {
             all.add(last);
         }
         return all;
+    }
+
+    /**
+     * The most speed the client can have once it has applied all of them in order, from {@code speed}: a replacing one ends what was.
+     * Only what can still be on its way: not one from before {@code settled}, which a tick of the client's has gone by with, nor
+     * one from before {@code oldest}, longer ago than its connection takes. What was sent some ticks apart gets there as far apart,
+     * give or take {@link #BUNCHED}, and wears off in between ({@code wears}: not in a glide).
+     */
+    public double speedAfterPending(double speed, long settled, long oldest, long now, boolean wears,
+                                    java.util.function.ToDoubleFunction<Velocity> part) {
+        double pushed = 0.0;
+        long at = now;
+        for (Velocity v : pendingVelocity) {
+            long then = Math.max(v.bindSeq, v.heldTo);
+            if (v.bindSeq <= settled || then < oldest) continue;
+            if (wears) pushed = after(pushed, then - at);
+            if (!v.add) speed = pushed = 0.0;
+            pushed += part.applyAsDouble(v);
+            at = then;
+        }
+        return speed + (wears ? after(pushed, now - at) : pushed);
+    }
+
+    /** How much closer together than they were sent pushes may get there. */
+    public static final int BUNCHED = 3;
+
+    /** Nothing was heard of the client from the ping {@code from} to the ping {@code to}: what it was sent since may have got there all at once. */
+    public void heldUntil(long from, long to) {
+        for (Velocity v : pendingVelocity) if (v.bindSeq > from) v.heldTo = to;
+    }
+
+    /** Of the updates bound to a ping at or before {@code seq}, drop all that another confirmed one followed; returns those. */
+    public List<Velocity> keepNewest(long seq) {
+        List<Velocity> dropped = List.of();
+        while (pendingVelocity.size() > 1) {
+            Iterator<Velocity> it = pendingVelocity.iterator();
+            it.next();
+            if (it.next().bindSeq > seq) break;
+            if (dropped.isEmpty()) dropped = new ArrayList<>();
+            dropped.add(pendingVelocity.pollFirst());
+        }
+        return dropped;
+    }
+
+    /** What is left of a push after so many ticks in the air, at the most: drag takes from it, or gravity. */
+    private double after(double push, long ticks) {
+        double g = gravity.now(0.08);
+        for (long k = BUNCHED; k < ticks && push > 0.01; k++) push = Math.max(push * 0.91, (push - g) * 0.98);
+        return push;
     }
 
     public double pendingSpeedBound() {

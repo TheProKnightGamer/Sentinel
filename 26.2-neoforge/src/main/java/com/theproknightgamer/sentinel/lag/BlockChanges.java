@@ -16,6 +16,7 @@ import org.jetbrains.annotations.Nullable;
 
 import java.util.IdentityHashMap;
 import java.util.Map;
+import java.util.function.BiPredicate;
 import java.util.function.Predicate;
 
 /**
@@ -57,6 +58,8 @@ public final class BlockChanges {
     private static final Map<Level, Long2IntOpenHashMap> FLOORS = new IdentityHashMap<>();
     /** Changes that brought a fluid where there was none. */
     private static final Map<Level, Long2IntOpenHashMap> FLOODED = new IdentityHashMap<>();
+    /** Changes that ended a bubble column. */
+    private static final Map<Level, Long2IntOpenHashMap> COLUMNS = new IdentityHashMap<>();
 
     /** A block that is no more: when it went, by whose click ({@link #NOBODY}: none), in which of that client's ticks. */
     private record Gone(int tick, int by, long clientTick, BlockState state, @Nullable VoxelShape shape) {}
@@ -112,9 +115,11 @@ public final class BlockChanges {
                 || !shape.equals(after.getCollisionShape(level, pos))) {
             map(FLOORS, level).put(pos.asLong(), (int) tick);
         }
-        if (holds(before) && !holds(after)) gone(HELD, level).put(pos.asLong(), new Gone((int) tick, id, clientTick, before, null));
+        // (Flowing water sinks step by step before it is gone, and the client swims on at the level it knows.)
+        if (holds(before) && (!holds(after) || after.getFluidState().getOwnHeight() < before.getFluidState().getOwnHeight())) gone(HELD, level).put(pos.asLong(), new Gone((int) tick, id, clientTick, before, null));
         if (!shape.isEmpty()) gone(WALLS, level).put(pos.asLong(), new Gone((int) tick, id, clientTick, before, shape));
         if (before.getFluidState().isEmpty() && !after.getFluidState().isEmpty()) map(FLOODED, level).put(pos.asLong(), (int) tick);
+        if (before.is(Blocks.BUBBLE_COLUMN) && !after.is(Blocks.BUBBLE_COLUMN)) map(COLUMNS, level).put(pos.asLong(), (int) tick);
     }
 
     /** Does this block slow or stop whatever is inside it? */
@@ -148,6 +153,16 @@ public final class BlockChanges {
         return anySince(FLOORS.get(level), box, sinceTick);
     }
 
+    /** Has something solid come to {@code pos} at or after {@code sinceTick}, where there was nothing, by anyone's doing but player {@code id}'s? */
+    public static boolean filledSince(Level level, BlockPos pos, long sinceTick, int id) {
+        Long2IntOpenHashMap m = FLOORS.get(level);
+        int t = m == null ? Integer.MIN_VALUE : m.get(pos.asLong());
+        if (t == Integer.MIN_VALUE || t < sinceTick || lastByHand(level, pos, id)) return false;
+        Long2ObjectOpenHashMap<Gone> walls = WALLS.get(level);
+        Gone g = walls == null ? null : walls.get(pos.asLong());
+        return g == null || g.tick < t;
+    }
+
     /** Was the last change to this block the doing of player {@code id}'s own click? */
     public static boolean lastByHand(Level level, BlockPos pos, int id) {
         Long2IntOpenHashMap m = BY_HAND.get(level);
@@ -160,12 +175,17 @@ public final class BlockChanges {
      * it has just cut: that still holds the move of the same tick (Entity#makeStuckInBlock).
      */
     public static boolean releasedSince(Level level, AABB box, long sinceTick, int id, long clientTick) {
+        return releasedSince(level, box, sinceTick, id, clientTick, s -> true);
+    }
+
+    /** The same, of blocks that {@code what} says yes to. */
+    public static boolean releasedSince(Level level, AABB box, long sinceTick, int id, long clientTick, Predicate<BlockState> what) {
         Long2ObjectOpenHashMap<Gone> m = HELD.get(level);
         if (m == null || m.isEmpty()) return false;
         int feet = Mth.floor(box.minY);
         return anyCell(box, (x, y, z) -> {
             Gone g = m.get(BlockPos.asLong(x, y, z));
-            return g != null && g.tick >= sinceTick && (y == feet || holdsAnyPart(g.state))
+            return g != null && g.tick >= sinceTick && (y == feet || holdsAnyPart(g.state)) && what.test(g.state)
                     && (g.by != id || g.clientTick == clientTick && sticks(g.state));
         });
     }
@@ -194,9 +214,50 @@ public final class BlockChanges {
         });
     }
 
+    /**
+     * The same question about the block itself: does {@code test} say yes to something solid that has gone from {@code box}? One that
+     * the player broke counts in that same tick: the click comes before the move in it.
+     */
+    public static boolean anyGone(Level level, AABB box, long sinceTick, int id, long clientTick, BiPredicate<BlockPos, BlockState> test) {
+        Long2ObjectOpenHashMap<Gone> m = WALLS.get(level);
+        if (m == null || m.isEmpty()) return false;
+        return anyCell(box, (x, y, z) -> {
+            Gone g = m.get(BlockPos.asLong(x, y, z));
+            return g != null && g.tick >= sinceTick && (g.by != id || g.clientTick == clientTick) && test.test(new BlockPos(x, y, z), g.state);
+        });
+    }
+
     /** Has a fluid come into {@code box} at or after {@code sinceTick}? */
     public static boolean floodedSince(Level level, AABB box, long sinceTick) {
         return anySince(FLOODED.get(level), box, sinceTick);
+    }
+
+    /** Has a bubble column in {@code box} come to an end at or after {@code sinceTick}, by anyone's doing but player {@code id}'s? */
+    public static boolean columnEndedSince(Level level, AABB box, long sinceTick, int id) {
+        Long2IntOpenHashMap m = COLUMNS.get(level);
+        if (m == null || m.isEmpty()) return false;
+        return anyCell(box, (x, y, z) -> {
+            int t = m.get(BlockPos.asLong(x, y, z));
+            return t != Integer.MIN_VALUE && t >= sinceTick && !lastByHand(level, new BlockPos(x, y, z), id);
+        });
+    }
+
+    /**
+     * Over how many blocks of ground did {@code box} touch the top cell of a bubble column (air above it) that has ended at or after
+     * {@code sinceTick}? Not one that player {@code id} took away itself: its client knows of that at once.
+     */
+    public static int columnTopsEndedSince(Level level, AABB box, long sinceTick, int id) {
+        Long2IntOpenHashMap m = COLUMNS.get(level);
+        if (m == null || m.isEmpty()) return 0;
+        int[] tops = {0};
+        anyCell(box, (x, y, z) -> {
+            int t = m.get(BlockPos.asLong(x, y, z)), above = m.get(BlockPos.asLong(x, y + 1, z));
+            BlockPos over = new BlockPos(x, y + 1, z);
+            if (t != Integer.MIN_VALUE && t >= sinceTick && (above == Integer.MIN_VALUE || above < sinceTick) && !lastByHand(level, new BlockPos(x, y, z), id)
+                    && level.isLoaded(over) && level.getBlockState(over).getFluidState().isEmpty()) tops[0]++;
+            return false;
+        });
+        return tops[0];
     }
 
     /** Was there piston activity within reach of {@code box} (a piston moves blocks up to 12 away; heads push 1)? */
@@ -246,7 +307,7 @@ public final class BlockChanges {
                 m.trim();
             }
         }
-        for (Map<Level, Long2IntOpenHashMap> maps : java.util.List.of(LOG, PISTONS, FLOODED, FLOORS)) {
+        for (Map<Level, Long2IntOpenHashMap> maps : java.util.List.of(LOG, PISTONS, FLOODED, COLUMNS, FLOORS)) {
             for (Long2IntOpenHashMap m : maps.values()) {
                 ObjectIterator<Long2IntMap.Entry> it = m.long2IntEntrySet().fastIterator();
                 while (it.hasNext()) {
@@ -263,6 +324,7 @@ public final class BlockChanges {
         HELD.clear();
         WALLS.clear();
         FLOODED.clear();
+        COLUMNS.clear();
         FLOORS.clear();
         BY_HAND.clear();
         hand = null;

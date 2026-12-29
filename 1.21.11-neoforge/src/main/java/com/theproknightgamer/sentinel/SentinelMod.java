@@ -6,6 +6,7 @@ import com.theproknightgamer.sentinel.command.SentinelCommand;
 import com.theproknightgamer.sentinel.data.PlayerData;
 import com.theproknightgamer.sentinel.data.PlayerDataRegistry;
 import com.theproknightgamer.sentinel.data.Records;
+import com.theproknightgamer.sentinel.disguise.Disguise;
 import com.theproknightgamer.sentinel.net.FirewallHandler;
 import com.theproknightgamer.sentinel.lag.TimerCheck;
 import com.theproknightgamer.sentinel.support.SampleBridge;
@@ -15,6 +16,7 @@ import com.theproknightgamer.sentinel.util.Guard;
 import io.netty.channel.Channel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.projectile.FireworkRocketEntity;
+import net.neoforged.bus.api.EventPriority;
 import net.neoforged.bus.api.IEventBus;
 import net.neoforged.bus.api.SubscribeEvent;
 import net.neoforged.fml.ModContainer;
@@ -63,9 +65,16 @@ public class SentinelMod {
         SentinelCommand.register(e.getDispatcher());
     }
 
+    /** Last, so that NeoForge's own commands are there. */
+    @SubscribeEvent(priority = EventPriority.LOWEST)
+    public void onCommandsRegistered(RegisterCommandsEvent e) {
+        Disguise.register(e.getDispatcher());
+    }
+
     @SubscribeEvent
     public void onServerStarting(ServerStartingEvent e) {
         Records.load();
+        Disguise.load();
     }
 
     @SubscribeEvent
@@ -151,6 +160,7 @@ public class SentinelMod {
             data.resetMotion();       // respawn places the player somewhere new — don't diff across it
             data.teleportMovesLeft = Config.graceTeleport();
             data.lastArrivalTick = SampleBridge.tick(player);
+            data.arrived = true;
             data.client.clearVelocity();
             install(player); // rebind to the fresh ServerPlayer on the reused connection
         } catch (Throwable t) {
@@ -166,6 +176,7 @@ public class SentinelMod {
             data.resetMotion();       // a dimension change is a hard position discontinuity
             data.teleportMovesLeft = Config.graceTeleport();
             data.lastArrivalTick = SampleBridge.tick(player);
+            data.arrived = true;
             install(player);
         } catch (Throwable t) {
             Guard.report("dimension change", t);

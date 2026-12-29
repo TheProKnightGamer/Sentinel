@@ -139,7 +139,7 @@ public final class AntiDupeSaveLinks {
             links.open.add(target);
             PLAYERS_BY_TARGET.computeIfAbsent(target, t -> new HashSet<>()).add(player.getUUID());
         }
-        if (links.size() > MAX_TARGETS_PER_PLAYER) {
+        if (links.size() > MAX_TARGETS_PER_PLAYER && !SaveWatch.jointSaveMustWait(player.getUUID())) {
             flush(server, List.of(player.getUUID()), null, null);
         }
     }
@@ -169,7 +169,8 @@ public final class AntiDupeSaveLinks {
         }
         links.saveDue = true;
         long now = System.currentTimeMillis();
-        if (now - links.lastJointSaveMs >= CLOSE_SAVE_INTERVAL_MS || links.size() > MAX_TARGETS_PER_PLAYER) {
+        if ((now - links.lastJointSaveMs >= CLOSE_SAVE_INTERVAL_MS || links.size() > MAX_TARGETS_PER_PLAYER)
+                && !SaveWatch.jointSaveMustWait(player.getUUID())) {
             flush(server, List.of(player.getUUID()), null, null);
         }
     }
@@ -189,7 +190,8 @@ public final class AntiDupeSaveLinks {
         List<UUID> due = new ArrayList<>();
         for (Map.Entry<UUID, Links> entry : LINKS.entrySet()) {
             Links links = entry.getValue();
-            if (links.saveDue && now - links.lastJointSaveMs >= CLOSE_SAVE_INTERVAL_MS) {
+            if (links.saveDue && now - links.lastJointSaveMs >= CLOSE_SAVE_INTERVAL_MS
+                    && !SaveWatch.jointSaveMustWait(entry.getKey())) {
                 due.add(entry.getKey());
             }
         }
@@ -300,6 +302,7 @@ public final class AntiDupeSaveLinks {
                 collect(links.closed, targets, queue);
             }
 
+            Set<UUID> notSaved = new HashSet<>();
             PlayerList playerList = server.getPlayerList();
             for (UUID id : players) {
                 if (id.equals(skipPlayer)) {
@@ -307,8 +310,13 @@ public final class AntiDupeSaveLinks {
                 }
                 ServerPlayer online = playerList.getPlayer(id);
                 // A player whose saves are slow gets fewer joint saves: each one stalls the server that long.
-                if (online != null && SaveWatch.mayJointSave(id)) {
+                if (online == null) {
+                    continue;
+                }
+                if (SaveWatch.mayJointSave(id)) {
                     ((PlayerListAccessor) playerList).antidupe$invokeSave(online);
+                } else {
+                    notSaved.add(id);
                 }
             }
 
@@ -324,6 +332,11 @@ public final class AntiDupeSaveLinks {
             for (UUID id : players) {
                 Links links = LINKS.get(id);
                 if (links == null) {
+                    continue;
+                }
+                if (notSaved.contains(id)) { // still owed: the links stay until this player is written too
+                    links.saveDue = true;
+                    links.lastJointSaveMs = now;
                     continue;
                 }
                 for (Target target : links.closed) {

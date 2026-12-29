@@ -226,13 +226,16 @@ public final class EntityHistory {
         if (t == null || t.count == 0) return false;
         int start = (t.head - t.count + SIZE) % SIZE;
         if (t.tick[start] > fromTick || t.lastTick < fromTick) return false;
+        boolean any = false;
         for (int k = t.before(fromTick); k < t.count; k++) {
             int i = (start + k) % SIZE;
             if (t.tick[i] < fromTick) continue;
             if (t.tick[i] > toTick) break;
+            if (!any && t.tick[i] > fromTick) return false; // (it was away when the window began: there is a record of every tick else)
             v.visit((t.minX[i] + t.maxX[i]) * 0.5, t.minY[i], (t.minZ[i] + t.maxZ[i]) * 0.5);
+            any = true;
         }
-        return true;
+        return any;
     }
 
     /** Record boxes grown to a common size (centred horizontally, feet fixed). */
@@ -317,8 +320,8 @@ public final class EntityHistory {
     /**
      * The window of server ticks whose broadcast positions the client may be rendering for {@code target}.
      *
-     * <p>Upper end: packets sent during the tick after the acknowledged one may already have been applied (they
-     * precede the next ping), so {@code ackedTick + 1}, never beyond the present.
+     * <p>Upper end: packets sent after the acknowledged ping and before the next one may already have been applied, so the tick
+     * of that next one ({@code ackedTick + 1}, but for the quick ticks after a stall), never beyond the present.
      *
      * <p>Lower end: {@code InterpolationHandler} moves one step per <em>client</em> tick, three steps toward each
      * new target, restarting from wherever the entity is when a newer target arrives. The pick at the start of a
@@ -334,7 +337,7 @@ public final class EntityHistory {
         return ackThreeClientTicksAgo - interval - 3;
     }
 
-    public static long windowEnd(long ackedTick, long nowTick) {
-        return Math.min(ackedTick + 1, nowTick);
+    public static long windowEnd(Transactions tx, long ackedTick, long nowTick) {
+        return Math.min(Math.max(ackedTick + 1, tx.pingAfter(ackedTick)), nowTick);
     }
 }

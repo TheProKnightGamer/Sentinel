@@ -5,6 +5,7 @@ import com.theproknightgamer.sentinel.check.Eyes;
 import com.theproknightgamer.sentinel.data.CheckId;
 import com.theproknightgamer.sentinel.data.PacketType;
 import com.theproknightgamer.sentinel.data.PlayerData;
+import com.theproknightgamer.sentinel.data.PlayerDataRegistry;
 import com.theproknightgamer.sentinel.enforce.DropDecision;
 import com.theproknightgamer.sentinel.enforce.Enforcer;
 import com.theproknightgamer.sentinel.lag.BlockChanges;
@@ -21,6 +22,7 @@ import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.tags.BlockTags;
 import net.minecraft.tags.FluidTags;
 import net.minecraft.util.Mth;
+import net.minecraft.world.effect.MobEffectInstance;
 import net.minecraft.world.effect.MobEffects;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.Pose;
@@ -86,8 +88,12 @@ public final class MovementChecks {
     private static final double CONTACT = 1.0e-6;
     /** An overlap vanilla takes for none (VoxelShape#collide). A wall that stopped a player may overlap by a rounding error. */
     private static final double FLUSH = 1.0e-7;
+    /** The overlap with a block that the server lets a move end with (ServerGamePacketListenerImpl#isPlayerCollidingWithAnythingNew). */
+    private static final double OVERLAP = 1.0e-5;
     /** Ticks the physics checks stay suppressed after the body was found embedded in blocks (un-stick ejection). */
     private static final int STUCK_GRACE_TICKS = 5;
+    /** Ticks it takes to fall to the floor in a block that was put around the body. */
+    private static final int SUNK_IN_TICKS = 10;
     /** Deflation before the embed test, so flush contact (floor, wall, ceiling) never counts as penetration. */
     private static final double INSIDE_BLOCK_EPS = 1.0e-3;
     /** The same for a block that holds a body it touches: a web does from an overlap of 1e-5 on (Entity#checkInsideBlocks). */
@@ -104,6 +110,7 @@ public final class MovementChecks {
         FallIntegrity.beginMove(d);
         DropDecision dec = judge(p, d, x, y, z, yaw, pitch, onGroundClaim, hasPos, hasRot, tick);
         // (The answer to a teleport always says "not on the ground", and the client has it as before.)
+        if (!d.teleportReply) d.loading = false; // (only the answer to a teleport comes from a client that is still loading)
         if (d.teleportReply && hasPos) d.teleportReply = false;
         else d.lastClaim = onGroundClaim;
         // Read before vanilla moves the player: the move starts here.
@@ -111,11 +118,27 @@ public final class MovementChecks {
         return dec;
     }
 
+    /** A move that vanilla ignores, with a teleport on its way: what is under the client there? It may have landed on it, jumped or bounced off it. */
+    public static void ignored(ServerPlayer p, PlayerData d, double x, double y, double z, boolean onGround) {
+        long tick = com.theproknightgamer.sentinel.support.SampleBridge.tick(p);
+        boolean reached = d.noteIgnored(x, y, z), landed = onGround && d.landedAt(x, y, z, d.client.jumpPower.max(d.tx, tick), d.client.stepHeight.max(d.tx, tick));
+        if (!reached && !landed || p.distanceToSqr(x, y, z) > 32.0 * 32.0 || !p.level().isLoaded(BlockPos.containing(x, y, z))) return;
+        AABB feet = p.getBoundingBox().move(x - p.getX(), y - p.getY(), z - p.getZ());
+        // (Inside a wall nobody stands, unless the client has not heard of it yet: that is often what the teleport is for. And whoever
+        // it was put around falls on in it, to the floor below.)
+        boolean on = !p.level().noCollision(p, under(feet, 0.01)), free = p.level().noCollision(p, feet.deflate(INSIDE_BLOCK_EPS)), floor = on && free;
+        // (Its own block will do, also one whose click was ignored for this teleport: these landings are counted.)
+        boolean own = d.onRefusedBlock(feet) || d.onRefusedBlock(feet, false);
+        if (landed && (on || own) && (free || BlockChanges.changedSince(p.level(), feet, uncertainSince(d, tick) - SUNK_IN_TICKS))) d.stands(x, y, z, inAnyFluid(p.level(), feet) || verticalModifier(p, feet));
+        if (reached && floor) d.noteIgnoredFloor(y, d.client.jumpPower.max(d.tx, tick), overBounceSource(p, feet));
+    }
+
     private static DropDecision judge(ServerPlayer p, PlayerData d, double x, double y, double z,
                                       float yaw, float pitch, boolean onGroundClaim, boolean hasPos, boolean hasRot, long tick) {
         long now = System.nanoTime();
         d.moveBuffer.record(now, hasPos ? PacketType.MOVE : PacketType.ROTATE, false, -1, x, y, z, 0L);
         observeState(p, d, tick);
+        if (d.mayGlideOn(tick)) d.ownGlideTick = d.clientTicks;
 
         DropDecision dec = DropDecision.PASS;
         // Timer runs on the network thread; when it enforces, the setback is carried out here.
@@ -142,6 +165,13 @@ public final class MovementChecks {
             if (d.teleportMovesLeft > 0) d.teleportMovesLeft--;
             if (d.vehicleMovesLeft > 0) d.vehicleMovesLeft--;
             ex = Exemptions.Movement.FULL;
+        }
+
+        if (hasPos && d.arrived) {
+            // Its answer to the teleport there may have gone by while the server still took it to be loading. This is no first sign of
+            // where it is, then, but its first tick, with whatever has pushed it since: it starts where the server put it.
+            if (!d.hasLastMove) remember(d, p.getX(), p.getY(), p.getZ(), p.getYRot(), p.getXRot(), p.onGround(), now);
+            d.arrived = false;
         }
 
         if (!hasPos || !d.hasLastMove) {
@@ -182,7 +212,8 @@ public final class MovementChecks {
             // A relocation's grace moves skip the movement model (the client's velocity after it isn't known well
             // enough), but not every bound: a few relocations can be had on demand (getting off a boat, out of a
             // bed), and an unbounded grace made each one three free moves of vanilla's ten blocks.
-            double len = Math.sqrt(m.dx * m.dx + m.dy * m.dy + m.dz * m.dz);
+            double len = d.answerOff(m.dx, m.dy, m.dz, d.client.jumpPower.max(d.tx, tick),
+                    p.onClimbable() || inAnyFluid(p.level(), m.prevBox) || d.client.levitation.any(d.tx, tick), ex == Exemptions.Movement.GLIDE || p.isFallFlying());
             if (len > graceCap) {
                 dec = dec.or(Enforcer.handle(p, d, CheckId.SPEED,
                         fmt("move of %.2f during a teleport's grace (max %.2f)", len, graceCap)));
@@ -195,10 +226,12 @@ public final class MovementChecks {
             remember(d, x, y, z, yaw, pitch, onGroundClaim, now);
             d.lastClientOnGround = d.lastGroundMaybeAir = d.groundHeld != 0;
             d.lastGroundSaid = d.groundHeld == 1;
+            if (d.groundHeld == 2 && d.heldLent) d.lendFloor();
             d.glideMotionY = 0.0;
             return dec;
         }
 
+        d.trailPush = Math.min(TRAIL_PUSH_MAX, d.trailPush + (ex == Exemptions.Movement.GLIDE ? GLIDE_PUSH_REGAIN : TRAIL_PUSH_REGAIN));
         if (ex == Exemptions.Movement.GLIDE) {
             m.gliding = true;
             d.glideOn = GlideOn.before(d, tick);
@@ -235,13 +268,23 @@ public final class MovementChecks {
 
         if (ex.full()) {
             // Keep every baseline current, so the first judged move after the exemption measures from here.
+            m.resolvePushes(); // (first: a push that lifts by a hair is a flight, with the drag of one)
             m.resolveGround();
             d.lastHoriz = m.horiz;
             if (boundedGrace) {
                 // A grace move is not judged, but what it hands on is: no more than the speed the relocation left
                 // the client with plus a few ticks of input. Taken as it came, the last grace move's size became
                 // the next judged move's momentum — and its rise a ballistic climb the air model would carry on.
-                double carry = d.graceCarry + PlayerData.GRACE_CARRY_SLACK;
+                // (And any push that came with it or since, which the client has on top.)
+                double carry = d.graceCarry + PlayerData.GRACE_CARRY_SLACK + d.gracePush;
+                for (ClientState.Velocity v : d.client.confirmedUpdates(d.tx.ackedSeq())) {
+                    d.gracePush += v.horizontal();
+                    d.graceMoveCap += v.size();
+                }
+                double open = 0.0;
+                for (ClientState.Velocity v : m.pushes) open = Math.max(open, v.horizontal());
+                usedInGrace(m, carry);
+                carry += open;
                 if (m.horiz > carry) {
                     double k = carry / m.horiz;
                     m.storeDx = m.dx * k;
@@ -253,7 +296,7 @@ public final class MovementChecks {
                 m.extraDyCap = d.graceCarry;
             }
             d.lastDrag = Double.NaN;
-            d.lastDragAlt = Double.NaN;
+            d.lastDragAlt = boundedGrace && m.prevGround ? groundDrag(m) : Double.NaN; // (it may have jumped off: that tick ran on the ground)
             d.resetAirState();
             d.kbActive = false;
             // A push still in flight may have been applied on this very move, which nothing here looked at. Once
@@ -262,11 +305,11 @@ public final class MovementChecks {
             d.client.dropJudgement(d.tx.ackedSeq());
             d.client.consumeVelocity(d.tx.ackedSeq());
             finish(d, m, x, y, z, yaw, pitch, onGroundClaim, now, !boundedGrace);
+            if (m.appliedThrough != null) d.client.consumeThrough(m.appliedThrough);
             if (dec.dropped()) d.moveBuffer.markLastDropped(dec.causeOrdinal());
             return dec;
         }
 
-        d.trailPush = Math.min(TRAIL_PUSH_MAX, d.trailPush + TRAIL_PUSH_REGAIN);
         m.boosted = d.glideBoosted;
         d.glideBoosted = false;
         m.resolvePushes();
@@ -308,9 +351,41 @@ public final class MovementChecks {
         dec = dec.or(phase(m, x, y, z, stuck));
 
         m.settleVelocity();
+        if (d.lentOff && (m.horiz != 0.0 || m.dy != 0.0)) {
+            d.lentOff = false;
+            if (m.dy > 0.0 && !dec.dropped()) FallIntegrity.jumpedOffLentFloor(p, d);
+            // (Down from there without a jump: the next one need not be on real ground first. It is counted all the same.)
+            else if (m.dy < 0.0) d.floorLent = false;
+        }
         finish(d, m, x, y, z, yaw, pitch, onGroundClaim, now, false);
         if (dec.dropped()) d.moveBuffer.markLastDropped(dec.causeOrdinal());
         return dec;
+    }
+
+    /**
+     * Did this grace move need pushes that are still in flight? Then the client has them now: what they gave stays with it for the
+     * rest of the grace, and no later move gets them again.
+     */
+    private static void usedInGrace(Move m, double carry) {
+        PlayerData d = m.d;
+        double own = Math.max(Math.max(d.client.jumpPower.max(d.tx, m.tick), 0.6),
+                fallHigh(d, m.tick, d.lastDeltaY, d.client.gravity.min(d.tx, m.tick)));
+        if (m.inWater) own = Math.max(own, risen(m, d.lastDeltaY));
+        double rise = Math.max(own, d.graceCarry);
+        // (Those it is known to have by now are no sign that it has the next one as well.)
+        for (ClientState.Velocity v : d.client.confirmedUpdates(d.tx.ackedSeq())) {
+            rise += Math.max(0.0, v.y);
+            carry += v.horizontal();
+        }
+        if (m.dy <= rise + FLY_TOLERANCE && m.horiz <= carry) return;
+        List<ClientState.Velocity> open = d.client.uncertainUpdates(d.tx.ackedSeq(), d.clientTicks, m.tick);
+        for (int k = 1; k <= open.size(); k++) {
+            ClientState.Velocity last = open.get(k - 1), v = ClientState.combine(open, 0, k);
+            d.gracePush += last.horizontal();
+            d.graceMoveCap += last.size();
+            m.appliedThrough = last;
+            if (m.dy <= Math.max(rise, v.y + (v.add ? Math.max(d.lastDeltaY, 0.0) : 0.0)) + FLY_TOLERANCE && m.horiz <= carry + v.horizontal()) return;
+        }
     }
 
     /** The modifier of a sprint (LivingEntity#setSprinting): it multiplies the finished value. */
@@ -333,7 +408,8 @@ public final class MovementChecks {
         d.observeUse(p.isUsingItem(), tick);
         c.waterEfficiency.observe(p.getAttributeValue(Attributes.WATER_MOVEMENT_EFFICIENCY), tick);
         c.swimSpeed.observe(p.getAttributeValue(NeoForgeMod.SWIM_SPEED), tick);
-        c.levitation.observe(p.hasEffect(MobEffects.LEVITATION) ? 1.0 : 0.0, tick);
+        MobEffectInstance levitating = p.getEffect(MobEffects.LEVITATION);
+        c.levitation.observe(levitating == null ? 0.0 : levitating.getAmplifier() + 1.0, tick);
         c.slowFalling.observe(p.hasEffect(MobEffects.SLOW_FALLING) ? 1.0 : 0.0, tick);
         c.dolphinsGrace.observe(p.hasEffect(MobEffects.DOLPHINS_GRACE) ? 1.0 : 0.0, tick);
         c.movementEfficiency.observe(p.getAttributeValue(Attributes.MOVEMENT_EFFICIENCY), tick);
@@ -369,21 +445,20 @@ public final class MovementChecks {
         if (overBounceSource(m.p, m.prevBox) || overBounceSource(m.p, m.newBox)) d.bounceNear = BOUNCE_NEAR_TICKS;
         else if (d.bounceNear > 0) d.bounceNear--;
         if (!exempt && d.bounceNear > 0) dyBase = Math.max(dyBase, fell);
-        if (!exempt && !m.verticalJudged) {
-            double cap = Math.max(Math.max(m.d.client.jumpPower.max(m.d.tx, m.tick), 0.6), maxVelocityY(m));
-            cap = Math.max(cap, fallHigh(d, m.tick, d.lastDeltaY, m.d.client.gravity.min(m.d.tx, m.tick)));
-            if (m.inWater) cap = Math.max(cap, risen(m, d.lastDeltaY));
-            if (m.dy > cap) {
-                double back = blockRebound(m);
-                cap = Math.max(cap, back);
-                for (ClientState.Velocity v : m.pushes) if (v.add) cap = Math.max(cap, back + v.y);     // a blast on top of the bounce
-            }
-            dyBase = Math.min(dyBase, Math.max(cap, m.extraDyCap));
+        if (!exempt && !m.verticalJudged) dyBase = Math.min(dyBase, mostHandedOver(m));
+        if (m.snowLifted) {
+            dyBase = 0.0;
+            d.snowLiftTick = d.clientTicks;
         }
-        d.lastDeltaY = dyBase;
+        // The answer to a teleport is no tick of the client's: gravity has not acted since. The tick that follows still has the speed
+        // the teleport left it, most often none: it does not run into the floor then, and is not on the ground after it.
+        if (!d.teleportReply || m.horiz != 0.0 || m.dy != 0.0) d.lastDeltaY = dyBase;
+        d.pushedDown = sentDown(m);
         d.earnedDy = fell;
-        d.fall2 = d.fall1;
-        d.fall1 = Math.max(0.0, -fell);
+        if (!d.teleportReply || m.horiz != 0.0 || m.dy != 0.0) {
+            d.fall2 = d.fall1;
+            d.fall1 = Math.max(0.0, -fell);
+        }
         d.horizBefore = m.horizBefore;
         if (m.storeSet) {
             d.lastDx = m.storeDx;
@@ -392,15 +467,24 @@ public final class MovementChecks {
             d.lastDx = m.dx;
             d.lastDz = m.dz;
         }
-        d.lastClientOnGround = m.clientGroundAfter;
+        d.pushHeldBack = false;
+        d.heldBackDx = m.heldBack ? m.dx : Double.NaN;
+        d.heldBackDz = m.heldBack ? m.dz : Double.NaN;
+        d.lastClientOnGround = m.clientGroundAfter || m.onOwn;
+        if (m.onOwn) d.noteOwnFloor(m.newBox);
+        else d.leaveOwnFloor();
         d.lastLanded = m.ySupported;
-        d.lastGroundMaybeAir = m.groundAfterMaybeAir;
+        d.lastFellTrue = m.dy >= fell - 1.0e-6;
+        d.lastGroundMaybeAir = m.groundAfterMaybeAir || m.onOwn;
         d.lastGroundSaid = false;
         // (The answer is where the teleport went, to the last bit. Anything else in its place is a move.)
         if (d.teleportReply && d.groundHeld != 0 && m.horiz == 0.0 && m.dy == 0.0) {
             d.lastGroundSaid = d.groundHeld == 1 && !m.clientGroundAfter;
             d.lastClientOnGround = d.lastGroundMaybeAir = true;
         }
+        if (m.ySupported && d.lastFellTrue) d.floorLent = false;
+        else if (d.teleportReply && d.groundHeld == 2 && d.heldLent) d.lendFloor();
+        if (m.slimeAir) d.slimeAirTick = d.clientTicks;
         d.lastSteppedOver = m.steppedOver;
         d.lastHeadHit = hitCeiling(m);
         d.heightBefore = d.lastHeight;
@@ -408,6 +492,7 @@ public final class MovementChecks {
         d.lastGlided = false;
         d.lastSprinting = m.sprinting;
         d.lastStartBox = m.prevBox;
+        d.lastHeld = m.held;
         d.attackSlowPending = false;
         d.possiblySlowed = false;
         remember(d, x, y, z, yaw, pitch, onGround, now);
@@ -468,7 +553,9 @@ public final class MovementChecks {
         boolean prevGround;
         /** ...and it may as well have started in the air: "ground" here is only a block that has just changed, one a
          *  few hundredths below the feet, or a landing that set no onGround (see {@link #groundAfterMaybeAir}). */
-        boolean maybeAir;
+        boolean maybeAir, slimeAir;
+        /** It ended on a block of its own that the server never placed (see {@link PlayerData#onOwnFloor}). */
+        boolean onOwn;
         /** Nothing but the client's word for it (see {@link PlayerData#groundHeld}): enough to walk on, not to jump from. */
         boolean groundSaid;
         /** Support found by the vertical phase of this move, at the old X/Z (what sets vanilla's onGround). */
@@ -479,6 +566,8 @@ public final class MovementChecks {
         boolean clientGroundAfter;
         /** ...and it may still have been false: the move did not try to go down, or never touched the ground. */
         boolean groundAfterMaybeAir;
+        /** The snow the client was in made this rise higher (see {@link #snowLifted}). */
+        boolean snowLifted;
         boolean inWater, inLava, inOtherFluid;
         boolean climbable;
         /** Cobweb, honey wall, bubble column, powder snow, bounce block: vertical motion the gravity model can't predict. */
@@ -503,7 +592,9 @@ public final class MovementChecks {
          * (NaN if there is only one), the most input adds under that reading, and the drags left without it. One tick
          * has one state: a move that needed ground acceleration did not also keep its speed as in the air.
          */
-        double looseDrag = Double.NaN, looseAccel, firmDrag, firmDragAlt = Double.NaN;
+        double looseDrag = Double.NaN, looseAccel, firmDrag = Double.NaN, firmDragAlt = Double.NaN;
+        /** The loose reading is that of a block to jump off. */
+        boolean looseJump;
         boolean usingItemSlow;
         /** What input could add if the item in use did not slow the player down. */
         double accelNoItem, looseNoItem;
@@ -520,6 +611,8 @@ public final class MovementChecks {
         double stuckScale = 1.0;
         /** Something here slows a player in a way the push model does not follow (speed-factor block, web, bush). */
         boolean slowPossible;
+        /** A web, a bush or powder snow may hold this move, also one that has just gone: it takes all the speed there is at its end. */
+        boolean held;
 
         // Server-applied velocity: definitely applied / possibly applied at this move.
         ClientState.Velocity vConfirmed, vUncertain;
@@ -536,6 +629,8 @@ public final class MovementChecks {
         boolean gliding;
         /** How much of the last {@link #crowdPush} only the trail of an entity explained. */
         double trail;
+        /** Who gave most of it. */
+        int shover = -1;
         /** {@link #carryDrags} of this move, kept for the checks that run once the next move's are set. */
         double[] carried;
         /** This move went over a corner at the height of its top (see {@link #steppedOver}). */
@@ -544,6 +639,12 @@ public final class MovementChecks {
         /** The displacement stored as next tick's baseline, when horizontal() had to clamp it. */
         boolean storeSet;
         double storeDx, storeDz;
+        /** That is the speed of someone whom an edge may have held back; without one it is the move itself. */
+        boolean heldBack;
+        /** How tall the client may be by now, if that is more than the server has it (see {@link #upright}); NaN: not looked at yet. */
+        private double tallest = Double.NaN;
+        /** The parts of the move that an edge held back. */
+        boolean heldX, heldZ;
         /** A higher vertical baseline than finish() would otherwise hand on from an unjudged move (a grace move's). */
         double extraDyCap;
         /** Glide: the velocity after this move is known to be the move itself, and the dy to hand on. */
@@ -570,8 +671,7 @@ public final class MovementChecks {
 
         /** The last server tick the client provably saw, minus one for the broadcast lag of changes made mid-tick. */
         long uncertainSince() {
-            long acked = d.tx.ackedTick();
-            return acked == Long.MIN_VALUE ? tick - 40 : acked - 1;
+            return MovementChecks.uncertainSince(d, tick);
         }
 
         void resolveGround() {
@@ -581,9 +681,13 @@ public final class MovementChecks {
             groundSaid = d.lastGroundSaid && !groundNow;
             ySupported = dy <= 1.0e-9 && supported(p, d, prevBox.move(0.0, dy, 0.0), tick);
             newSupported = supported(p, d, newBox, tick);
-            maybeAir = prevGround && (!groundNow || !groundClient || d.lastGroundMaybeAir);
+            // (A slight push down throws who stands on slime off it for a tick, and it says so without a position.)
+            // Never two ticks in a row.
+            slimeAir = prevGround && !d.lastClaim && d.clientTicks - d.slimeAirTick > 1 && blockBounce(this) > 0.0;
+            maybeAir = prevGround && (!groundNow || !groundClient || d.lastGroundMaybeAir || slimeAir);
             if (!ySupported && !newSupported && steppedOver(this)) newSupported = steppedOver = true;
             clientGroundAfter = ySupported || newSupported;
+            onOwn = !clientGroundAfter && dy <= 1.0e-9 && d.onOwnFloor(newBox);
             // Vanilla's onGround is a collision below during this move: a move that never tried to go down (it
             // entered the tick with no downward velocity — after a glide that ended on the floor, or a teleport
             // that zeroed it; or it rose, and a jump that ends on a ledge is one) ends with onGround false on solid
@@ -591,9 +695,11 @@ public final class MovementChecks {
             // generously (a gap of a few hundredths, a block that changed since the client's last pong), and a
             // player flying past a ledge, or over blocks a blast has just taken, is still in the air. But only a move
             // that was a flight: feet held a hair above the floor, or bobbing there, are no flight, and reading them as
-            // one would let them glide on air drag for ever.
+            // one would let them glide on air drag for ever. (Only a glide can end like that, a hair above the floor and all but
+            // level: the client drops what little it still sinks, and its first tick on foot falls from there.)
             groundAfterMaybeAir = clientGroundAfter && (Math.abs(dy) <= 1.0e-9
-                    ? (d.lastDeltaY - d.client.gravity.min(d.tx, tick)) * 0.98 >= -1.0e-9 || pushedLevel(this) || stayedDown(this)
+                    ? (d.lastDeltaY - d.client.gravity.min(d.tx, tick)) * 0.98 > -DROPPED || pushedLevel(this) || stayedDown(this)
+                            || d.lastGlided && !touching(this, newBox)
                     : flying(this) && (dy > 0.0
                             || !(touching(this, prevBox.move(0.0, dy, 0.0)) || touching(this, newBox))));
         }
@@ -602,6 +708,7 @@ public final class MovementChecks {
         void clearHorizontalModel() {
             dragAlt = looseDrag = firmDrag = firmDragAlt = Double.NaN;
             looseAccel = flow = 0.0;
+            looseJump = false;
             takeoff = usingItemSlow = false;
             boostX = boostZ = 0.0;
         }
@@ -633,10 +740,11 @@ public final class MovementChecks {
                 geyser = d.geyserLaunch;
                 extraDyCap = Math.max(extraDyCap, geyser); // what it hands on when the player leaves it
             }
+            extraDyCap = Math.max(extraDyCap, columnThrow(this));
             boolean special = inWater || inLava || inOtherFluid || climbable || verticalModifier;
             if (special) d.lastSpecialMoveTick = d.clientTicks;
             leftFluid = d.lastFluidMoveTick != Long.MIN_VALUE && d.clientTicks - d.lastFluidMoveTick <= 1;
-            if (inWater || inLava || inOtherFluid) d.lastFluidMoveTick = d.clientTicks;
+            if (inWater || inLava || inOtherFluid || waterGone(this)) d.lastFluidMoveTick = d.clientTicks; // (gone here, but not yet for the client)
             carryingSpecial = special || (d.lastSpecialMoveTick != Long.MIN_VALUE
                     && d.clientTicks - d.lastSpecialMoveTick <= SPECIAL_CARRY_TICKS);
             horizontalModel(this);
@@ -666,13 +774,21 @@ public final class MovementChecks {
          * they do has not been applied for that.
          */
         private boolean boostGives(ClientState.Velocity then) {
-            if (!boosted || vConfirmed != null && !vConfirmed.add) return false;
+            if (!boosted) return false;
+            // (One that a move of the glide may have had already is no more to come than none.)
+            if (vConfirmed == null || vConfirmed.seenUncertain) {
+                for (ClientState.Velocity b : boosts(NO_PUSHES)) if (gives(then == null ? b : b.combinedWith(then))) return true;
+            }
+            if (vConfirmed == null || !vConfirmed.add) return false;
             for (ClientState.Velocity b : boosts(NO_PUSHES)) {
-                if (vConfirmed != null) b = b.combinedWith(vConfirmed);
-                if (then != null) b = b.combinedWith(then);
-                if (Math.abs(dy - b.y) < 0.02 && Math.hypot(dx - b.x, dz - b.z) <= mostAccel(this) + SPEED_TOLERANCE) return true;
+                b = b.combinedWith(vConfirmed);
+                if (gives(then == null ? b : b.combinedWith(then))) return true;
             }
             return false;
+        }
+
+        private boolean gives(ClientState.Velocity b) {
+            return Math.abs(dy - b.y) < 0.02 && Math.hypot(dx - b.x, dz - b.z) <= mostAccel(this) + SPEED_TOLERANCE;
         }
 
         /** The least speed along (x, z) that a rocket's last boost can have left: what a push came on top of. */
@@ -685,13 +801,16 @@ public final class MovementChecks {
         /** The updates the client may have applied by this move; what the ground readings go by as well. */
         void resolvePushes() {
             long acked = d.tx.ackedSeq();
-            pushes = boosts(pushHypotheses(d.client.confirmedUpdates(acked), d.client.uncertainUpdates(acked, d.clientTicks)));
+            pushes = boosts(pushHypotheses(d.client.confirmedUpdates(acked), d.client.uncertainUpdates(acked, d.clientTicks, tick)));
         }
+
+        /** Pushes in flight that this move did not show, though it showed one sent after them. */
+        List<ClientState.Velocity> skipped = List.of();
 
         void resolveVelocity() {
             long acked = d.tx.ackedSeq();
             List<ClientState.Velocity> sure = d.client.confirmedUpdates(acked);
-            List<ClientState.Velocity> open = d.client.uncertainUpdates(acked, d.clientTicks);
+            List<ClientState.Velocity> open = d.client.uncertainUpdates(acked, d.clientTicks, tick);
             vConfirmed = ClientState.combine(sure, 0, sure.size());
             vUncertain = ClientState.combine(open, 0, open.size());
             pushes = boosts(pushHypotheses(sure, open));
@@ -702,12 +821,27 @@ public final class MovementChecks {
             // a victim already running along the push), wait for the confirmation — and remember that it may already
             // have been applied.
             int applied = 0, maybe = 0;
+            long undecided = 0L;
             ClientState.Velocity soFar = null;
             boolean boost = boostGives(null);
             for (int k = 1; k <= open.size(); k++) {
                 ClientState.Velocity last = open.get(k - 1), with = ClientState.combine(open, 0, k);
                 boolean boostToo = with.add && boostGives(with);
                 int fit = boost ? boostToo || looksLike(this, with) ? 0 : -1 : boostToo ? 1 : fit(this, soFar, with);
+                // Some of the ones before it may give the same move without it. (After a blast's push comes the motion that this left
+                // the player with, as the server has it: all but the same, and a tick of the client's can fall between the two.)
+                if (fit > 0 && !boostToo) {
+                    for (int j = applied + 1; j < k; j++) {
+                        if ((undecided >> j & 1L) == 0L) continue;
+                        ClientState.Velocity some = ClientState.combine(open, 0, j);
+                        int over = fit(this, some, with);
+                        if (over > 0) continue;
+                        applied = j;
+                        soFar = some;
+                        fit = over;
+                        break;
+                    }
+                }
                 // A push too small to see goes with the one before it.
                 if (fit == 0 && applied > 0 && applied == k - 1 && last.add && last.size() < SPEED_TOLERANCE) fit = 1;
                 if (Config.logDetections()) {
@@ -722,6 +856,17 @@ public final class MovementChecks {
                     soFar = with;
                 } else if (fit == 0) {
                     maybe = k;
+                    undecided |= 1L << k;
+                }
+            }
+            // The first few may have been taken in an earlier move, and this one is what came after them (see pushHypotheses): used up too.
+            for (int j = 1; applied == 0 && j < open.size() && open.get(j - 1).seenUncertain; j++) {
+                for (int k = j + 1; k <= open.size(); k++) {
+                    ClientState.Velocity some = ClientState.combine(open, j, k);
+                    if (fit(this, soFar, some) <= 0) continue;
+                    applied = k;
+                    soFar = some;
+                    skipped = open.subList(0, j);
                 }
             }
             if (applied > 0) {
@@ -734,8 +879,23 @@ public final class MovementChecks {
                 // Added to pushes that may or may not have come with it, how much of it was left can't be said.
                 boolean alone = !v.add || (k == 1 && vConfirmed == null);
                 boolean stopped = stoppedOn(this, Direction.Axis.X, v.x) || stoppedOn(this, Direction.Axis.Z, v.z);
-                v.markSeen(d.clientTicks, alone && !stopped ? leastAfterApplying(this, v) : 0.0, verticalModifier && !geyserOnly);
+                boolean caught = verticalModifier && !geyserOnly;
+                v.markSeen(d.clientTicks, alone && !stopped && !(caught && takenInWeb(v)) ? leastAfterApplying(this, v) : 0.0, caught);
+                v.shown |= stopped || (verticalModifier && !geyserOnly) || carriesInto(this, ClientState.combine(open, 0, k));
             }
+        }
+
+        /**
+         * Whether a web, a bush or powder snow held this move, also one the player is just leaving, and the move shows what they let
+         * through of this push: they have taken all the rest of it then. (A walk against it comes off: 0.1 of it, slowed as well.)
+         */
+        private boolean takenInWeb(ClientState.Velocity v) {
+            AABB body = lastSwept().deflate(TOUCHES);
+            boolean web = anyBlockIn(p.level(), body, s -> s.is(Blocks.COBWEB));
+            if (!web && !anyBlockIn(p.level(), body, s -> s.is(Blocks.SWEET_BERRY_BUSH) || s.is(Blocks.POWDER_SNOW))) return false;
+            double speed = Math.hypot(v.x, v.z);
+            if (speed < 0.05) return dy >= v.y * (web ? 0.05 : 0.75) - 0.01;
+            return (dx * v.x + dz * v.z) / speed >= (web ? speed * 0.25 - 0.04 : speed * 0.8 - 0.11);
         }
 
         void settleVelocity() {
@@ -750,7 +910,8 @@ public final class MovementChecks {
 
     /**
      * What the client may have applied by this move, as single velocities. Of the updates it has confirmed: all of them,
-     * less any first few that an earlier move may already have shown. Of those in flight: the first few, or all.
+     * less any first few that an earlier move may already have shown. Of those in flight: the first few,
+     * or all; again less any first few already shown, as a tick of the client's can fall between two that were sent together.
      */
     private static ClientState.Velocity[] pushHypotheses(List<ClientState.Velocity> sure, List<ClientState.Velocity> open) {
         if (sure.isEmpty() && open.isEmpty()) return NO_PUSHES;
@@ -768,6 +929,9 @@ public final class MovementChecks {
                 ClientState.Velocity some = ClientState.combine(open, 0, k);
                 out.add(v == null ? some : v.combinedWith(some));
             }
+        }
+        for (int j = 1; first == 1 && j < open.size() && open.get(j - 1).seenUncertain && out.size() < MAX_PUSHES; j++) {
+            for (int k = j + 1; k <= open.size(); k++) out.add(ClientState.combine(open, j, k));
         }
         return out.toArray(NO_PUSHES);
     }
@@ -799,15 +963,24 @@ public final class MovementChecks {
         if ((without != null || !with.add || Math.abs(with.y) > 0.1) && !m.d.client.levitation.any(m.d.tx, m.tick)) {
             double dWith = pushMiss(m, with), dNo = pushMiss(m, without);
             // A step onto a slab or a stair hides what the vertical velocity was, also one made in the tick a fall ends.
-            boolean stepped = (m.prevGround ? m.dy >= LOWEST_STEP : m.dy > 0.0 && m.d.lastDeltaY < m.d.client.gravity.max(m.d.tx, m.tick))
-                    && m.dy <= m.d.client.stepHeight.max(m.d.tx, m.tick) + 0.01 && (m.steppedOver || touching(m, m.newBox));
-            if (dWith + 0.02 < dNo && (!stepped || dWith < 0.003)) return 1;
-            boolean hidden = stepped || dNo + 0.02 < dWith && riseGivenUp(m, with.y);
+            // (From a hair above the floor the lowest step is that much lower.)
+            boolean stepped = (m.prevGround && (m.dy >= LOWEST_STEP || m.dy <= 0.0 || touching(m, m.prevBox)) ? m.dy >= LOWEST_STEP
+                    : m.dy > 0.0 && m.d.lastDeltaY < m.d.client.gravity.max(m.d.tx, m.tick))
+                    && m.dy <= m.d.client.stepHeight.max(m.d.tx, m.tick) + 0.01 && (m.steppedOver || touching(m, m.newBox) || topAt(m, m.newBox, false));
+            // (Thrown up by slime that has gone: that is as good without the push.)
+            double back = m.prevGround && m.dy > 0.0 ? blockRebound(m) : 0.0;
+            if (back > 0.0 && m.dy <= back + 0.01) return 0;
+            // (A rise that was given up says as little about the push that gave it as about the next one: the way along decides.)
+            boolean given = false;
+            for (ClientState.Velocity h : onConfirmed(m, without)) given |= h != null && h.y > 0.0 && (riseGivenUp(m, h) || noRoom(m));
+            if (dWith + 0.02 < dNo && !given && (!stepped || dWith < 0.003 && carriesInto(m, with))) return 1;
+            boolean hidden = stepped || dNo + 0.02 < dWith && (riseGivenUp(m, with) || with.y > 0.0 && noRoom(m));
+            boolean bounced = with.add && m.prevGround && m.dy > 0.0 && blockBounce(m) > 0.0 && m.dy <= blockRebound(m) + with.y + 0.01;
             if (dNo + 0.02 < dWith && !hidden) return -1;
             // It fits neither, so it was not this push that moved the player. (A client that ignores its pushes fits
             // none of them: called undecided, every push that arrived together with another would go unjudged.) Only a
-            // ceiling can cut a push short.
-            if (dWith > FIT_NEITHER && !hidden && !ceilingAbove(m.p, m.prevBox, Math.max(with.y, 0.0) + 0.1)) return -1;
+            // ceiling can cut a push short, and only a bounce of a fall that was not seen in full can add to it.
+            if (dWith > FIT_NEITHER && !hidden && !bounced && !ceilingAbove(m.p, m.prevBox, Math.max(with.y, 0.0) + 0.1)) return -1;
         }
         boolean withFits = carriesInto(m, with), noFits = carriesInto(m, without);
         return withFits == noFits ? 0 : withFits ? 1 : -1;
@@ -839,15 +1012,20 @@ public final class MovementChecks {
         }
         boolean justLeft = d.lastSpecialMoveTick != Long.MIN_VALUE && d.clientTicks - d.lastSpecialMoveTick <= 1;
         if (m.inWater || m.inLava || justLeft) idle = inFluid(m, idle, falling);
+        if (m.prevGround && m.dy > 0.0) idle = withBounces(m, idle, g, keep);
         double jumpMin = d.client.jumpPower.min(d.tx, m.tick), jumpMax = d.client.jumpPower.max(d.tx, m.tick);
-        boolean headHit = hitCeiling(m);
+        // (Whose head is at the ceiling already doesn't rise at all.)
+        boolean headHit = hitCeiling(m) || !m.prevGround && Math.abs(m.dy) <= 1.0e-9 && headAt(m, m.prevBox.maxY);
         double best = Double.MAX_VALUE;
         for (ClientState.Velocity h : onConfirmed(m, v)) {
             for (double y : idle) {
                 double predicted = h == null ? y : h.add ? y + h.y : h.y;
                 if (headHit && Math.max(predicted, m.prevGround ? jumpMin : 0.0) >= m.dy) return 0.0; // the ceiling hides the rest
                 best = Math.min(best, verticalMiss(m, predicted));
-                if (h != null && (m.inWater || m.inLava)) best = Math.min(best, verticalMiss(m, predicted + SWIM_UP));
+                if (h != null && (m.inWater || m.inLava)) {
+                    best = Math.min(best, verticalMiss(m, predicted + SWIM_UP));
+                    if (m.p.isShiftKeyDown()) best = Math.min(best, verticalMiss(m, predicted - SWIM_UP));
+                }
                 if (m.prevGround && h != null) best = Math.min(best, Math.abs(m.dy - Math.max(predicted, jumpMin)));
             }
             if (m.prevGround && h == null && m.dy > 0.0) {
@@ -858,23 +1036,45 @@ public final class MovementChecks {
     }
 
     /**
+     * {@code idle}, and the vertical velocities a floor that bounces can have left the player with: that of the last fall, which the
+     * floor cut short, or of the one that would have come next (nothing is sent of a tick in which the floor takes all of it).
+     * {@code Entity#restituteMovementAfterCollisions} gives back what gravity would have taken in the part of the tick after the hit.
+     */
+    private static double[] withBounces(Move m, double[] idle, double g, double keep) {
+        double share = Math.max(blockBounce(m), m.d.client.bounciness.max(m.d.tx, m.tick));
+        if (share <= 0.0) return idle;
+        PlayerData d = m.d;
+        double[] hits = {(d.fall2 + g) * keep, (d.fall1 + g) * keep, d.pushedDown};
+        double[] all = java.util.Arrays.copyOf(idle, idle.length + hits.length);
+        for (int i = 0; i < hits.length; i++) {
+            double hit = hits[i];
+            double part = hit <= 0.0 ? 0.0 : Math.min(1.0, d.fall1 / hit); // how much of its way the floor left it
+            all[idle.length + i] = ((part * g + hit) * (1.0 + part * (keep - 1.0)) * share - g) * keep;
+        }
+        return all;
+    }
+
+    /**
      * {@code idle}, and what a tick in water (0.8, a sixteenth of gravity) or lava (0.5 or 0.8, and a quarter more)
-     * leaves of the last move or, on the bottom, of nothing; swimming up adds 0.04. Whether the last tick was spent in
+     * leaves of the last move or, on the bottom and under a ceiling, of nothing; swimming up adds 0.04. Whether the last tick was spent in
      * the fluid is not known for certain: it may have begun above it.
      */
     private static double[] inFluid(Move m, double[] idle, double falling) {
         double last = m.d.lastDeltaY;
-        double[] wet = {falling, last * 0.8, last * 0.8 - 0.005, last * 0.8 + 0.035,
+        double[] wet = {falling, falling + SWIM_UP, last * 0.8, last * 0.8 - 0.005, last * 0.8 + 0.035,
                 last * 0.5 - 0.02, last * 0.5 + 0.02, last * 0.8 - 0.025, last * 0.8 + 0.015};
-        double[] bottom = m.prevGround ? new double[] {-0.005, 0.035, -0.02, 0.02} : new double[0];
-        if (adjacentWall(m.p, m.prevBox)) { // against a bank the client is thrown out at 0.3, and may swim up as well
+        boolean stopped = m.prevGround || m.d.lastHeadHit; // by the bottom, or by a ceiling that took the rise
+        double[] bottom = stopped ? new double[] {-0.005, 0.035, -0.02, 0.02} : new double[0];
+        if (atBank(m)) { // against a bank the client is thrown out at 0.3, and may swim up as well
             bottom = java.util.Arrays.copyOf(bottom, bottom.length + 2);
             bottom[bottom.length - 2] = 0.3;
             bottom[bottom.length - 1] = 0.34;
         }
-        double[] all = java.util.Arrays.copyOf(idle, idle.length + wet.length + bottom.length);
-        System.arraycopy(wet, 0, all, idle.length, wet.length);
-        System.arraycopy(bottom, 0, all, idle.length + wet.length, bottom.length);
+        int n = idle.length, dry = n, wets = wet.length + bottom.length;
+        boolean sinks = m.p.isShiftKeyDown(); // (who sneaks is pulled down as much as jump lifts: LocalPlayer#aiStep)
+        double[] all = java.util.Arrays.copyOf(idle, n + (sinks ? 2 * wets : wets));
+        for (double[] part : new double[][] {wet, bottom}) for (double y : part) all[n++] = y;
+        if (sinks) for (int i = 0; i < wets; i++) all[n++] = all[dry + i] - SWIM_UP;
         return all;
     }
 
@@ -887,17 +1087,41 @@ public final class MovementChecks {
     private static boolean carriesInto(Move m, ClientState.Velocity v) {
         PlayerData d = m.d;
         double allowed = mostAccel(m) + m.flow + SPEED_TOLERANCE;
-        for (ClientState.Velocity h : onConfirmed(m, v)) {
-            for (double lastDrag : carryDrags(m)) {
-                double[] e = expected(m, h, false, lastDrag);
-                // What a wall stopped on this move does not show.
-                if (stoppedOn(m, Direction.Axis.X, e[0])) e[0] = towards(m.dx, e[0]);
-                if (stoppedOn(m, Direction.Axis.Z, e[1])) e[1] = towards(m.dz, e[1]);
-                if (residual(m, e[0], e[1]) <= allowed) return true;
-                if (d.possiblySlowed && residual(m, e[0] * 0.6, e[1] * 0.6) <= allowed) return true;
+        // (A wall the last move ended against has taken what ran into it, and what held that move all of it: see bestFit.)
+        boolean x = ranInto(m, d.lastDx, 0.0), z = ranInto(m, 0.0, d.lastDz), held = heldBySlime(m), edge = !Double.isNaN(d.heldBackDx);
+        double nearest = allowed + CROWD_MOST, offX = 0.0, offZ = 0.0;
+        for (int cut = 0; cut < 6; cut++) {
+            if (cut == 5 ? !edge : cut == 4 ? !held : cut == 3 ? !(x && z || d.lastHeld) : cut == 2 ? !z : cut == 1 && !x) continue;
+            double keptX = cut == 4 ? SLIME_HOLD : (cut & 1) != 0 ? 0.0 : 1.0, keptZ = cut == 4 ? SLIME_HOLD : (cut & 2) != 0 ? 0.0 : 1.0;
+            if (cut == 5) { // (nor is it known whether an edge held it back)
+                keptX = d.lastDx == 0.0 ? 1.0 : d.heldBackDx / d.lastDx;
+                keptZ = d.lastDz == 0.0 ? 1.0 : d.heldBackDz / d.lastDz;
+            }
+            for (ClientState.Velocity h : onConfirmed(m, v)) {
+                for (double lastDrag : carryDrags(m)) {
+                    double[] e = expected(m, h, false, lastDrag, keptX, keptZ);
+                    if (m.takeoff) { // (the boost of a sprint-jump runs into the wall as well)
+                        double bx = e[0] + m.boostX, bz = e[1] + m.boostZ;
+                        if (stoppedOn(m, Direction.Axis.X, bx)) bx = towards(m.dx, bx);
+                        if (stoppedOn(m, Direction.Axis.Z, bz)) bz = towards(m.dz, bz);
+                        if (Math.hypot(m.dx - bx, m.dz - bz) <= allowed) return true;
+                    }
+                    // What a wall stopped on this move does not show.
+                    if (stoppedOn(m, Direction.Axis.X, e[0])) e[0] = towards(m.dx, e[0]);
+                    if (stoppedOn(m, Direction.Axis.Z, e[1])) e[1] = towards(m.dz, e[1]);
+                    double off = residual(m, e[0], e[1]);
+                    if (off <= allowed) return true;
+                    if (d.possiblySlowed && residual(m, e[0] * 0.6, e[1] * 0.6) <= allowed) return true;
+                    if (off < nearest) {
+                        nearest = off;
+                        offX = m.dx - e[0];
+                        offZ = m.dz - e[1];
+                    }
+                }
             }
         }
-        return false;
+        // (Whoever stands in the way of others is shoved by them as well.)
+        return nearest < allowed + CROWD_MOST && nearest <= allowed + crowdPush(m, offX, offZ);
     }
 
     /**
@@ -925,8 +1149,10 @@ public final class MovementChecks {
 
     private static double maxVelocityY(Move m) {
         if (m.pushes.length == 0) return 0.0;
-        // LivingEntity#travelInWater leaves a player against a bank with 0.3 upwards; a ladder with 0.2.
-        double swim = swimUp(m), most = 0.0, had = Math.max(m.d.lastDeltaY, swim > 0.0 || m.climbable ? 0.3 : 0.0);
+        // LivingEntity#travelInWater leaves a player against a bank with 0.3 upwards, also as the last thing before it is out of the
+        // water; a ladder with 0.2.
+        double swim = swimUp(m), most = 0.0;
+        double had = Math.max(m.d.lastDeltaY, swim > 0.0 || m.climbable || m.leftFluid && atBank(m) ? BANK_HOP : 0.0);
         for (ClientState.Velocity v : m.pushes) most = Math.max(most, v.y + (v.add ? had : 0.0) + swim);
         return most;
     }
@@ -994,11 +1220,16 @@ public final class MovementChecks {
             if (m.prevGround) {
                 BlockPos below = slidingOn(m);
                 double block = p.level().getBlockState(below).getFriction(p.level(), below, p);
+                // (Or on one that the server refused, or that has gone or become another.)
+                double[] of = frictions(m, block);
+                double bare = of[0];
+                block = of[1];
                 double friction = ClientState.modifiedKeep(block, d.client.frictionModifier.min(d.tx, m.tick));
                 double frictionLeast = ClientState.modifiedKeep(block, d.client.frictionModifier.max(d.tx, m.tick));
-                double groundAccel = speed * Math.max(groundPush(friction), groundPush(frictionLeast));
+                double groundAccel = speed * Math.max(groundPush(ClientState.modifiedKeep(bare, d.client.frictionModifier.min(d.tx, m.tick))),
+                        Math.max(groundPush(friction), groundPush(frictionLeast)));
                 m.drag = friction * airKeep;
-                keepLeast *= frictionLeast;
+                keepLeast *= Math.min(frictionLeast, ClientState.modifiedKeep(bare, d.client.frictionModifier.max(d.tx, m.tick)));
                 m.accel = groundAccel;
                 if (m.groundNow != m.groundClient) {
                     // The two readings of "was on the ground" disagree (an edge). The acceleration is bounded by the
@@ -1024,6 +1255,15 @@ public final class MovementChecks {
                     m.looseAccel = d.lastSprinting ? 0.026 : airAccel;
                     m.firmDrag = groundDrag;
                     if (Math.abs(groundDrag - keepLeast) > 1.0e-6) m.firmDragAlt = keepLeast;
+                }
+                if (block > bare) {
+                    // On the block that has gone, or without it: the push of plain ground doesn't come with the glide of ice.
+                    double slid = speed * Math.max(groundPush(friction), groundPush(frictionLeast));
+                    m.looseAccel = Double.isNaN(m.looseDrag) ? slid : Math.max(slid, m.looseAccel);
+                    if (Double.isNaN(m.looseDrag)) m.looseDrag = groundDrag;
+                    m.looseJump = true;
+                    m.firmDrag = ClientState.modifiedKeep(bare, d.client.frictionModifier.min(d.tx, m.tick)) * airKeep;
+                    m.firmDragAlt = Double.NaN;
                 }
             } else {
                 m.drag = airKeep;
@@ -1062,7 +1302,7 @@ public final class MovementChecks {
         if (ground && m.sprinting && (m.dy > 0.0 || m.dy == 0.0 && !m.claim && d.lastClaim) && jumpable) {
             if (m.dy >= jumpMin - 0.01 || riseGivenUp(m, jumpMin)
                     || (m.dy == 0.0 ? ceilingAbove(p, m.prevBox, CONTACT)
-                    : m.verticalModifier || ceilingAbove(p, m.prevBox, jumpMin)
+                    : m.verticalModifier || ceilingAbove(p, m.prevBox, jumpMin) || hitCeiling(m)
                     || BlockChanges.changedSince(p.level(), m.prevBox.expandTowards(0.0, jumpMin + 0.5, 0.0),
                             m.uncertainSince()))) {
                 m.takeoff = true;
@@ -1074,6 +1314,43 @@ public final class MovementChecks {
         m.blockScale = carryFactor(m);
         m.carryScale = d.lastGlided ? 1.0 : m.blockScale; // Player#getBlockSpeedFactor: nothing slows a glide
         m.stuckScale = stuckFactor(m);
+    }
+
+    /**
+     * The least and the most friction, from {@code bare} on, that the client may have slid on: of a block that the server refused, or
+     * that has gone here or become another (by the player's own click the client does without it at once, but still reads the block
+     * that is there now). It is that of the block half a block under the feet: a carpet or a slab on ice is as slippery as the ice.
+     */
+    private static double[] frictions(Move m, double bare) {
+        ServerPlayer p = m.p;
+        PlayerData d = m.d;
+        double[] of = {bare, bare};
+        double on = Mth.floor(m.prevBox.minY - 0.500001F) + 0.5;
+        long since = sinceLastMove(m, HELD_BY_GONE_TICKS);
+        for (AABB feet : new AABB[] {m.prevBox, d.lastStartBox}) { // (off its edge: see slidingOn)
+            if (feet == null) continue;
+            AABB under = new AABB(feet.minX, on - 0.1, feet.minZ, feet.maxX, on + 0.1, feet.maxZ);
+            of[1] = Math.max(of[1], d.refusedFriction(under));
+            // What carried the client may have gone, and with it the column that counts: the friction is that of the block under it.
+            AABB soles = new AABB(feet.minX, m.prevBox.minY - CONTACT, feet.minZ, feet.maxX, m.prevBox.minY, feet.maxZ);
+            BlockChanges.anyGone(p.level(), soles, since, p.getId(), Long.MIN_VALUE, (pos, s) -> {
+                BlockPos below = new BlockPos(pos.getX(), Mth.floor(on), pos.getZ());
+                double friction = p.level().getBlockState(below).getFriction(p.level(), below, p);
+                of[0] = Math.min(of[0], friction);
+                of[1] = Math.max(of[1], friction);
+                return false;
+            });
+            BlockChanges.anyGone(p.level(), under, since, p.getId(), Long.MIN_VALUE, (pos, s) -> {
+                of[0] = Math.min(of[0], s.getFriction(p.level(), pos, p));
+                of[1] = Math.max(of[1], s.getFriction(p.level(), pos, p));
+                return false;
+            });
+            BlockChanges.anyGone(p.level(), under, since, p.getId(), d.clientTicks, (pos, s) -> {
+                of[0] = Math.min(of[0], p.level().getBlockState(pos).getFriction(p.level(), pos, p));
+                return false;
+            });
+        }
+        return of;
     }
 
     /** {@code LivingEntity#getFrictionInfluencedSpeed}, per unit of speed: since 26.1, 1 at a friction of 0.6 or less. */
@@ -1152,6 +1429,9 @@ public final class MovementChecks {
                 s -> s.is(Blocks.COBWEB) || s.is(Blocks.SWEET_BERRY_BUSH) || s.is(Blocks.POWDER_SNOW))) {
             m.slowPossible = true;
         }
+        AABB way = m.lastSwept().inflate(0.01);
+        m.held = BlockChanges.stuckSince(level, way, sinceLastMove(m, STUCK_BY_GONE_TICKS)) || anyBlockIn(level, way,
+                s -> s.is(Blocks.COBWEB) || s.is(Blocks.SWEET_BERRY_BUSH) || s.is(Blocks.POWDER_SNOW));
         if (p.getAbilities().flying || !anyBlockIn(level, m.prevBox.deflate(0.01), s -> s.is(Blocks.COBWEB))) return 1.0;
         if (!anyBlockIn(level, leastBody(m).deflate(0.01), s -> s.is(Blocks.COBWEB))) return 1.0;
         if (BlockChanges.changedSince(level, m.prevBox, m.uncertainSince())) return 1.0;
@@ -1208,13 +1488,27 @@ public final class MovementChecks {
         return new double[] {ex * s, ez * s};
     }
 
+    /** The drag of the ground a move started on. */
+    private static double groundDrag(Move m) {
+        BlockPos below = slidingOn(m);
+        double friction = m.p.level().getBlockState(below).getFriction(m.p.level(), below, m.p);
+        return ClientState.modifiedKeep(friction, m.d.client.frictionModifier.max(m.d.tx, m.tick)) * m.d.client.airKeepMin(m.d.tx, m.tick);
+    }
+
     /**
      * The drags last tick's velocity may have been carried with: last tick's drag, and a second one when it was
-     * ambiguous (an edge). Before the model is seeded, this tick's drag stands in.
+     * ambiguous (an edge). Before the model is seeded, this tick's drag stands in, or the air's: a client that a teleport
+     * took from the air has not come down on the floor under it before the end of its next tick. In the air, the ground's stands in as
+     * well if the last move, which no model judged, may have been a jump.
      */
     private static double[] carryDrags(Move m) {
         PlayerData d = m.d;
-        if (Double.isNaN(d.lastDrag)) return new double[] {m.drag};
+        if (Double.isNaN(d.lastDrag)) {
+            double air = m.d.client.airKeepMax(m.d.tx, m.tick);
+            if (m.inWater || m.inLava || m.inOtherFluid) return new double[] {m.drag};
+            if (m.drag < air) return new double[] {m.drag, air};
+            return Double.isNaN(d.lastDragAlt) ? new double[] {m.drag} : new double[] {m.drag, d.lastDragAlt};
+        }
         if (Double.isNaN(d.lastDragAlt)) return new double[] {d.lastDrag};
         return new double[] {d.lastDrag, d.lastDragAlt};
     }
@@ -1266,13 +1560,29 @@ public final class MovementChecks {
 
     private static double[] bestFit(Move m, boolean slowed, double accel, boolean takeoff) {
         double[] best = bestFit(m, slowed, accel, takeoff, 1.0, 1.0);
-        if (best[0] <= 0.0 || m.pushes.length == 0) return best;
+        if (best[0] <= 0.0) return best;
         // A wall the last move ended against has taken what ran into it; a push comes on top of what was left.
-        boolean x = flushAgainst(m.p, m.prevBox, m.d.lastDx, 0.0), z = flushAgainst(m.p, m.prevBox, 0.0, m.d.lastDz);
+        boolean pushed = m.pushes.length > 0, x = pushed && ranInto(m, m.d.lastDx, 0.0), z = pushed && ranInto(m, 0.0, m.d.lastDz);
         if (x) best = better(best, bestFit(m, slowed, accel, takeoff, 0.0, 1.0));
         if (z) best = better(best, bestFit(m, slowed, accel, takeoff, 1.0, 0.0));
         if (x && z) best = better(best, bestFit(m, slowed, accel, takeoff, 0.0, 0.0));
+        if (pushed && heldBySlime(m)) best = better(best, bestFit(m, slowed, accel, takeoff, SLIME_HOLD, SLIME_HOLD));
+        // What held the last move (a web, a bush, powder snow) has taken all of its speed.
+        if (pushed && m.d.lastHeld) best = better(best, bestFit(m, slowed, accel, takeoff, 0.0, 0.0));
+        // Nor is it known whether an edge held the player back (see keepBackedOffSpeed): if not, the last move itself is what goes on.
+        PlayerData d = m.d;
+        if (!Double.isNaN(d.heldBackDx)) {
+            best = better(best, bestFit(m, slowed, accel, takeoff, d.lastDx == 0.0 ? 1.0 : d.heldBackDx / d.lastDx, d.lastDz == 0.0 ? 1.0 : d.heldBackDz / d.lastDz));
+        }
         return best;
+    }
+
+    /** What {@code SlimeBlock#stepOn} leaves of the speed of who hardly bounces on it: 0.4, and a fifth of what it goes up or down with. */
+    private static final double SLIME_HOLD = 0.41, SLIME_LEAST = 0.4;
+
+    /** May slime have held the player back at the end of the last move? (A push against the way it went then shows nearly whole.) */
+    private static boolean heldBySlime(Move m) {
+        return m.prevGround && m.d.fall1 < 0.2 && blockBounce(m) > 0.0;
     }
 
     private static double[] better(double[] a, double[] b) {
@@ -1335,18 +1645,55 @@ public final class MovementChecks {
 
     /** The best fit without the fluid the server has there; the model stays the dry one if it fits. */
     private static double[] dryFit(Move m, boolean slowed) {
+        return fitIn(m, slowed, false);
+    }
+
+    /** The best fit in water ({@code wet}), or without any fluid; the model stays that one if it fits. */
+    private static double[] fitIn(Move m, boolean slowed, boolean wet) {
         boolean water = m.inWater, lava = m.inLava;
-        m.inWater = m.inLava = false;
+        m.inWater = wet;
+        m.inLava = false;
         m.clearHorizontalModel();
         horizontalModel(m);
-        double[] dry = bestFit(m, slowed);
+        double[] fit = bestFit(m, slowed);
         m.inWater = water;
         m.inLava = lava;
-        if (dry[0] > 0.0) {
+        if (fit[0] > 0.0) {
             m.clearHorizontalModel();
             horizontalModel(m);
         }
-        return dry;
+        return fit;
+    }
+
+    /**
+     * Is this the move of a glider in water that has gone here, for all but its client? The water ends the glide there, but not the
+     * speed it came with: from that on the client moves as a swimmer does.
+     */
+    private static boolean swimsOn(Move m, double column) {
+        PlayerData d = m.d;
+        double was = d.lastGlided ? d.glideMotionY : d.lastDeltaY, up = SWIM_UP * d.client.swimSpeed.max(d.tx, m.tick) + SWIM_STEER;
+        if (m.dy > Math.max(column, d.lastGlided ? was : was * 0.8) + up
+                || m.dy < Math.min(column > 0.0 ? -COLUMN_DRAG : 0.0, was) - up) return false;
+        double[] fit = fitIn(m, false, true);
+        if (fit[0] <= 0.0 || d.possiblySlowed && fitIn(m, true, true)[0] <= 0.0) return true;
+        if (fit[0] > crowdPush(m, m.dx - fit[1], m.dz - fit[2])) return false;
+        m.inWater = true;
+        m.clearHorizontalModel();
+        horizontalModel(m); // (shoved: the model stays the water's all the same)
+        m.inWater = false;
+        return true;
+    }
+
+    /** How far a swimmer's look (0.06 of the way there), gravity in water and rounding move the vertical speed in a tick. */
+    private static final double SWIM_STEER = 0.08;
+
+    /** Was there water around the body that has gone without the client having heard yet? */
+    private static boolean waterGone(Move m) {
+        // (Water drives a swimmer for as long as it lasts: holding pongs back must not make that any longer.)
+        long since = sinceLastMove(m, HELD_BY_GONE_TICKS), view = m.d.viewLastTick();
+        if (view != Long.MIN_VALUE) since = Math.max(since, view - 1);
+        return BlockChanges.releasedSince(m.p.level(), m.prevBox.deflate(TOUCHES), since, m.p.getId(),
+                m.d.clientTicks, s -> s.getFluidState().is(FluidTags.WATER));
     }
 
     private static DropDecision horizontal(Move m) {
@@ -1363,6 +1710,7 @@ public final class MovementChecks {
             // The first move after an exemption, or after the model stood down: the velocity carried in is known
             // only as a size. Judged on that, and it seeds the model with what it was allowed to carry on.
             DropDecision dec = looseHorizontal(m, false);
+            if (m.appliedNow != null && !m.storeSet) keepBackedOffSpeed(m, d.attackSlowPending, false);
             d.lastDrag = nextDrag;
             d.lastDragAlt = m.dragAlt;
             return dec;
@@ -1428,15 +1776,27 @@ public final class MovementChecks {
                 m.looseAccel = m.looseNoItem;
             }
         }
+        if (excess > 0.0 && !m.inWater && !m.inLava && waterGone(m)) {
+            // Or the water has dried up here, and the client swims on in it: Depth Strider drives it harder there than anything in
+            // the air, and the water's own drag comes with that. (Asked last: a shove over a puddle would pass for swimming, and
+            // the next move in the air be too fast for the drag of water.)
+            double[] wet = fitIn(m, slowed, true);
+            if (wet[0] <= push) {
+                fit = wet;
+                excess = 0.0;
+                nextDrag = m.drag;
+                nextDragAlt = m.dragAlt;
+            }
+        }
         if (excess > 0.0 && pistonNearby(m)) excess = 0.0;
         if (!Double.isNaN(m.looseDrag)) {
             // On the ground or off it: a move that input could not have made in the air was made on the ground, and
             // then the ground's drag applies to it as well. (Without this, feet held a hair above the floor would
             // have the acceleration of the one and the glide of the other.)
             double accel = m.looseAccel - (SPEED_TOLERANCE - LOOSE_TOLERANCE); // what is let through here is kept at 0.91 a tick
-            double[] loose = bestFit(m, false, accel, false);
+            double[] loose = bestFit(m, false, accel, m.looseJump && m.takeoff);
             if (loose[0] > 0.0 && slowed) {
-                double[] hit = bestFit(m, true, accel, false);
+                double[] hit = bestFit(m, true, accel, m.looseJump && m.takeoff);
                 if (hit[0] < loose[0]) loose = hit;
             }
             if (loose[0] > 0.0 && loose[0] > crowdPush(m, m.dx - loose[1], m.dz - loose[2]) + wallRebound(m) && !pistonNearby(m)) {
@@ -1461,7 +1821,8 @@ public final class MovementChecks {
             d.lastHoriz = m.horiz - excess;
         } else {
             d.lastHoriz = m.horiz;
-            if (fit != null) keepBackedOffSpeed(m, slowed, nextDragAlt == m.looseDrag || nextDrag == m.looseDrag);
+            // (Also if only its size could be judged, as that of any sneaker's: it stood still at the edge with a push, say.)
+            if (fit != null || !m.climbable) keepBackedOffSpeed(m, slowed, nextDragAlt == m.looseDrag || nextDrag == m.looseDrag);
         }
         if (m.stuckScale < 1.0) {
             // A web leaves the player with no velocity at all, whatever this move covered.
@@ -1517,28 +1878,59 @@ public final class MovementChecks {
      * where the move fell short, that speed is what is carried on.
      */
     private static void keepBackedOffSpeed(Move m, boolean slowed, boolean loose) {
-        if (!m.p.isShiftKeyDown() || m.dy > 1.0e-9 || m.p.getAbilities().flying || m.inWater || m.inLava) return;
-        double[] e = expected(m, m.appliedNow, slowed, carryDrags(m)[0]);
-        boolean shortX = Math.abs(e[0]) > Math.abs(m.dx), shortZ = Math.abs(e[1]) > Math.abs(m.dz);
-        if (!shortX && !shortZ || !nearGround(m, m.prevBox)) return;
+        if (!m.p.isShiftKeyDown() || m.dy > 1.0e-9 || m.p.getAbilities().flying) return;
+        // (Where it is not known what it slid on, it goes on with the most.)
+        double[] kept = null;
+        for (double drag : carryDrags(m)) {
+            double[] e = expected(m, m.appliedNow, slowed, drag), k = backedOff(m, e, loose);
+            if (k != null) heldParts(m, e);
+            if (k != null && (kept == null || Math.hypot(k[0], k[1]) > Math.hypot(kept[0], kept[1]))) kept = k;
+        }
+        if (kept == null) return;
+        m.storeDx = kept[0];
+        m.storeDz = kept[1];
+        m.storeSet = m.heldBack = true;
+        m.d.lastHoriz = Math.hypot(kept[0], kept[1]);
+    }
+
+    /** What a sneaker held back on this move goes on with, had it entered it with {@code e}; null if no edge held it back. */
+    private static double[] backedOff(Move m, double[] e, boolean loose) {
+        // (Never past nothing: who goes the other way is not held back from this one.)
+        boolean shortX = Math.abs(e[0]) > Math.abs(m.dx) && e[0] * m.dx >= 0.0, shortZ = Math.abs(e[1]) > Math.abs(m.dz) && e[1] * m.dz >= 0.0;
+        if (!shortX && !shortZ || !m.prevGround && !nearGround(m, m.prevBox)) return null;
         // Vanilla shortens a move in steps until it no longer ends over the edge: one step further on it still would.
         double onX = m.dx + Math.copySign(EDGE_STEP, e[0]), onZ = m.dz + Math.copySign(EDGE_STEP, e[1]);
         boolean corner = shortX && shortZ && canFall(m, onX, onZ);
         shortX &= corner || canFall(m, onX, 0.0);
         shortZ &= corner || canFall(m, 0.0, onZ);
-        if (!shortX && !shortZ) return;
-        double size = Math.sqrt(e[0] * e[0] + e[1] * e[1]), most = size + m.accel;
+        if (!shortX && !shortZ) return null;
+        double size = Math.sqrt(e[0] * e[0] + e[1] * e[1]), most = size + m.accel + m.flow; // (it holds back who wades just the same)
         // It may have run on the ground or in the air. One size that covers both: the ground's speed-up is only kept with
         // the ground's drag.
         if (loose) most = Math.max(size + m.looseAccel, most * m.firmDrag / m.looseDrag);
         double keptX = m.dx, keptZ = m.dz;
-        if (shortX) keptX = Math.copySign(Math.min(Math.abs(e[0]) + m.accel, shortZ ? most : rest(most, m.dz)), e[0]);
-        if (shortZ) keptZ = Math.copySign(Math.min(Math.abs(e[1]) + m.accel, shortX ? most : rest(most, m.dx)), e[1]);
-        double kept = Math.sqrt(keptX * keptX + keptZ * keptZ), scale = shortX && shortZ && kept > most ? most / kept : 1.0;
-        m.storeDx = keptX * scale;
-        m.storeDz = keptZ * scale;
-        m.storeSet = true;
-        m.d.lastHoriz = kept * scale;
+        if (shortX) keptX = Math.copySign(Math.min(Math.abs(e[0]) + m.accel + m.flow, shortZ ? most : rest(most, m.dz)), e[0]);
+        if (shortZ) keptZ = Math.copySign(Math.min(Math.abs(e[1]) + m.accel + m.flow, shortX ? most : rest(most, m.dx)), e[1]);
+        // (Never less than it moved: it may have run on with more of its speed than this reckons with.)
+        if (Math.abs(keptX) < Math.abs(m.dx)) keptX = m.dx;
+        if (Math.abs(keptZ) < Math.abs(m.dz)) keptZ = m.dz;
+        double length = Math.hypot(keptX, keptZ), scale = shortX && shortZ && length > most ? most / length : 1.0;
+        return new double[] {keptX * scale, keptZ * scale};
+    }
+
+    /**
+     * Which parts of the move did the edge hold back? Vanilla shortens the one along x while that alone ends past the edge, then the one
+     * along z, and both at once only at a corner that neither reaches alone: along the side of a floor the player goes on.
+     */
+    private static void heldParts(Move m, double[] e) {
+        boolean shortX = Math.abs(e[0]) > Math.abs(m.dx) && e[0] * m.dx >= 0.0, shortZ = Math.abs(e[1]) > Math.abs(m.dz) && e[1] * m.dz >= 0.0;
+        m.heldX |= shortX && canFall(m, m.dx + Math.copySign(EDGE_STEP, e[0]), 0.0);
+        m.heldZ |= shortZ && canFall(m, 0.0, m.dz + Math.copySign(EDGE_STEP, e[1]));
+        if (!shortX || !shortZ || m.heldX && m.heldZ) return;
+        for (int i = 0; i < 3; i++) { // (the last step of either may have been a part of one)
+            double x = m.dx + Math.copySign(i == 1 ? EDGE_STEP * 0.4 : EDGE_STEP, e[0]), z = m.dz + Math.copySign(i == 2 ? EDGE_STEP * 0.4 : EDGE_STEP, e[1]);
+            if (canFall(m, x, z) && !canFall(m, x, 0.0) && !canFall(m, 0.0, z)) m.heldX = m.heldZ = true;
+        }
     }
 
     /** What a vector of length {@code size} has left for one axis when the other has {@code other}. */
@@ -1552,7 +1944,14 @@ public final class MovementChecks {
     /** Would there be nothing within a step's height below the feet this far on ({@code Player#canFallAtLeast})? */
     private static boolean canFall(Move m, double dx, double dz) {
         AABB below = underStep(m, dx, dz);
-        return m.p.level().noCollision(m.p, below) || BlockChanges.changedSince(m.p.level(), below, m.uncertainSince());
+        // (Or was there, for a client that has yet to hear of what others put into it.)
+        for (VoxelShape shape : m.p.level().getCollisions(m.p, below)) {
+            for (AABB b : shape.toAabbs()) {
+                if (b.intersects(below) && !BlockChanges.filledSince(m.p.level(),
+                        BlockPos.containing((b.minX + b.maxX) * 0.5, b.minY, (b.minZ + b.maxZ) * 0.5), m.uncertainSince(), m.p.getId())) return false;
+            }
+        }
+        return true;
     }
 
     private static AABB underStep(Move m, double dx, double dz) {
@@ -1561,9 +1960,14 @@ public final class MovementChecks {
                 b.maxX + dx - 1.0e-6, b.minY, b.maxZ + dz - 1.0e-6);
     }
 
-    /** Something to stand on within a step's height below ({@code Player#isAboveGround}). */
+    /**
+     * Something to stand on within a step's height below ({@code Player#isAboveGround})? The client may still have what has just
+     * gone from there, and a block of its own that the server refused.
+     */
     private static boolean nearGround(Move m, AABB box) {
-        return !m.p.level().noCollision(m.p, under(box, m.d.client.stepHeight.max(m.d.tx, m.tick)));
+        AABB below = under(box, m.d.client.stepHeight.max(m.d.tx, m.tick));
+        return !m.p.level().noCollision(m.p, below) || m.d.anyRefused(b -> b.intersects(below))
+                || BlockChanges.floorChangedSince(m.p.level(), below, m.uncertainSince());
     }
 
     /** The space under these feet, down to {@code depth}. */
@@ -1662,6 +2066,8 @@ public final class MovementChecks {
     private static final double GLIDE_HARD_EXCESS = 0.3;
     /** How much of an excess one report pays for. */
     private static final double GLIDE_PAID = 0.1;
+    /** What is left of a shove a tick later at the most (a glide keeps 0.99 of its speed). */
+    private static final double GLIDE_WEARS_OFF = 0.995;
     /** Rockets at once that are reckoned with. */
     private static final int ROCKETS = 2;
     /** Client ticks a rocket's boost may outlast the client hearing that the rocket is gone. */
@@ -1700,7 +2106,6 @@ public final class MovementChecks {
             }
             return DropDecision.PASS;
         }
-
         // The look vector exactly as Entity#calculateViewVector builds it (float trig from the same table), from the
         // rotation the client sends with this move: the client turns between ticks, never inside one.
         float xRot = Mth.clamp(pitch % 360.0F, -90.0F, 90.0F);
@@ -1718,11 +2123,14 @@ public final class MovementChecks {
                         (d.lastDeltaY - gLow) * kLow, (d.lastDeltaY - gHigh) * kLow}
                 : new double[] {(d.lastDeltaY - gLow) * kHigh, (d.lastDeltaY - gHigh) * kHigh,
                         (d.lastDeltaY - gLow) * kLow, (d.lastDeltaY - gHigh) * kLow};
-        double push = crowdPush(m, m.dx - d.lastDx, m.dz - d.lastDz);
+        double push = 0.0;
         double step = d.client.stepHeight.max(d.tx, m.tick);
         List<double[]> starts = new ArrayList<>(vys.length + 5); // {vertical velocity, and what a jump adds along x and z}
         for (double vy : vys) starts.add(new double[] {vy, 0.0, 0.0});
         if (d.lastHeadHit) starts.add(new double[] {0.0, 0.0, 0.0}); // the ceiling took the rise
+        // A bubble column adds to the speed for every cell of it the body is in: also one that is gone here.
+        double column = endedColumnRise(m);
+        if (column > 0.0) starts.add(new double[] {column, 0.0, 0.0});
         if (m.leftFluid) for (double vy : inFluid(m, new double[0], vys[0])) starts.add(new double[] {vy, 0.0, 0.0});
         // A tick on foot ends with its gravity, which Slow Falling caps as well. (A glide's own is in the baseline.)
         double slowFall = slowAny && !d.lastGlided && d.lastDeltaY <= 0.0 ? Math.min(gLow, 0.01) : gLow;
@@ -1744,39 +2152,54 @@ public final class MovementChecks {
         // The last move may have been one on foot after all, slowed by the block under it.
         boolean maybeFoot = d.lastGlided && !Double.isNaN(d.lastDragAlt);
         double[] scales = maybeFoot && m.blockScale != 1.0 ? new double[] {1.0, m.blockScale} : new double[] {m.carryScale};
-        boolean wallX = flushAgainst(p, m.prevBox, d.lastDx, 0.0), wallZ = flushAgainst(p, m.prevBox, 0.0, d.lastDz);
-        for (double drag : glideCarries(m, wallX, wallZ)) {
-            // A wall takes the part of the velocity that ran into it (the sign says which; see glideCarries).
-            boolean cutX = drag == CUT_X || drag == CUT_BOTH, cutZ = drag == CUT_Z || drag == CUT_BOTH;
-            double keep = cutX || cutZ ? carryDrags(m)[0] : drag;
-            for (int k = 0; k < scales.length * starts.size(); k++) {
-                double scale = keep * scales[k / starts.size()];
-                double[] start = starts.get(k % starts.size());
-                double bx = cutX ? 0.0 : d.lastDx * scale, bz = cutZ ? 0.0 : d.lastDz * scale, vy = start[0];
-                for (double g : gravities) {
-                    // getEffectiveGravity: slow falling only caps gravity while the velocity points down.
-                    if (g < gLow && vy > 0.0) continue;
-                    double[] v = glideStep(bx + start[1], vy, bz + start[2], lx, ly, lz, h, g);
-                    lowest = Math.min(lowest, v[1]);
-                    double nx = towards(m.dx, v[0]), nz = towards(m.dz, v[2]);
-                    double exH = Math.sqrt((m.dx - nx) * (m.dx - nx) + (m.dz - nz) * (m.dz - nz)) - GLIDE_TOLERANCE - push;
-                    double top = v[1] + GLIDE_TOLERANCE;
-                    if (m.ySupported || m.newSupported) top = Math.max(top, GLIDE_TOLERANCE);  // the floor cut the fall
-                    if (m.newSupported && (m.groundNow || m.groundClient || v[1] < 0.0)) {
-                        top = Math.max(top, step + GLIDE_TOLERANCE);                           // stepped onto a ledge
-                    }
-                    double exV = m.dy - top;
-                    double ex = Math.max(exH, exV);
-                    if (ex < best) {
-                        best = ex;
-                        bestH = exH;
-                        bestV = exV;
-                        nearX = nx;
-                        nearZ = nz;
-                        ceiling = top;
+        boolean wallX = ranInto(m, d.lastDx, 0.0), wallZ = ranInto(m, 0.0, d.lastDz);
+        for (int pass = 0; pass < 2; pass++) {
+            for (double drag : glideCarries(m, wallX, wallZ)) {
+                // A wall takes the part of the velocity that ran into it (the sign says which; see glideCarries).
+                boolean cutX = drag == CUT_X || drag == CUT_BOTH, cutZ = drag == CUT_Z || drag == CUT_BOTH;
+                double keep = cutX || cutZ ? carryDrags(m)[0] : drag;
+                for (int k = 0; k < scales.length * starts.size(); k++) {
+                    double scale = keep * scales[k / starts.size()];
+                    double[] start = starts.get(k % starts.size());
+                    double bx = cutX ? 0.0 : d.lastDx * scale, bz = cutZ ? 0.0 : d.lastDz * scale, vy = start[0];
+                    for (double g : gravities) {
+                        // getEffectiveGravity: slow falling only caps gravity while the velocity points down.
+                        if (g < gLow && vy > 0.0) continue;
+                        double[] v = glideStep(bx + start[1], vy, bz + start[2], lx, ly, lz, h, g);
+                        lowest = Math.min(lowest, v[1]);
+                        double nx = towards(m.dx, v[0]), nz = towards(m.dz, v[2]);
+                        double exH = Math.sqrt((m.dx - nx) * (m.dx - nx) + (m.dz - nz) * (m.dz - nz)) - GLIDE_TOLERANCE - push;
+                        double top = v[1] + GLIDE_TOLERANCE;
+                        if (m.ySupported || m.newSupported) top = Math.max(top, GLIDE_TOLERANCE);  // the floor cut the fall
+                        if (m.newSupported && (m.groundNow || m.groundClient || v[1] < 0.0)) {
+                            top = Math.max(top, step + GLIDE_TOLERANCE);                           // stepped onto a ledge
+                        }
+                        double exV = m.dy - top;
+                        double ex = Math.max(exH, exV);
+                        if (ex < best) {
+                            best = ex;
+                            bestH = exH;
+                            bestV = exV;
+                            nearX = nx;
+                            nearZ = nz;
+                            ceiling = top;
+                        }
                     }
                 }
             }
+            if (pass > 0 || bestH <= 0.0) break;
+            // Others can have pushed it along what no glide explains. (Its speed may well have dropped all the same: a glider
+            // that brakes is pushed on by whoever comes from behind.)
+            push = crowdPush(m, m.dx - nearX, m.dz - nearZ);
+            if (push <= 0.0) break;
+            d.trailPush -= Math.min(m.trail, Math.max(0.0, Math.min(bestH, push) - (push - m.trail)));
+            if (m.shover >= 0 && bestH > 0.0) {
+                d.shovedBy = m.shover;
+                d.shovedTick = m.tick;
+                d.shovedX = m.dx - nearX;
+                d.shovedZ = m.dz - nearZ;
+            }
+            best = Double.MAX_VALUE;
         }
         boolean onFoot = !p.isFallFlying() || d.glideInterrupted(); // it may be
         if (onFoot) {
@@ -1784,6 +2207,7 @@ public final class MovementChecks {
             if (m.prevGround || d.lastHeadHit) lowest = Math.min(lowest, fallLow(d, m.tick, 0.0, gHigh));
         }
         if (maybeFoot) lowest -= gHigh; // (that tick's gravity is not in the baseline)
+        if (column > 0.0) lowest = Math.min(lowest, -COLUMN_DRAG);
         if (hitCeiling(m) || ceilingAbove(p, m.newBox, CONTACT) || standsUnder(m)) lowest = Math.min(lowest, 0.0);
         // The floor only ever makes a fall shorter: whoever comes down faster than any start explains was never up there. (A
         // hop of one tick would otherwise be a jump's boost every other tick, at a glide's drag.)
@@ -1795,19 +2219,35 @@ public final class MovementChecks {
             // last velocity, whole, plus input (and a jump); after that by what walking leaves of it.
             double keep = 0.0;
             for (double drag : carryDrags(m)) keep = Math.max(keep, drag);
-            double walkH = m.horiz - (Math.max(0.0, d.lastHoriz) * keep + SPEED_TOLERANCE + push + (m.takeoff ? SPRINT_JUMP_BOOST : 0.0));
-            double walkTop = (m.groundNow || m.groundClient)
-                    ? Math.max(d.client.jumpPower.max(d.tx, m.tick), step) + GLIDE_TOLERANCE
-                    : fallHigh(d, m.tick, d.lastDeltaY, slowFall) + GLIDE_TOLERANCE;
+            double shoved = Math.max(push, crowdPush(m, m.dx - d.lastDx, m.dz - d.lastDz));
+            double walkH = m.horiz - (Math.max(0.0, d.lastHoriz) * keep + SPEED_TOLERANCE + shoved + (m.takeoff ? SPRINT_JUMP_BOOST : 0.0));
+            // (Ground that only the client speaks of is no place to jump from: nothing but its word would lift it up a wall.)
+            double walkTop = (m.groundNow || m.groundClient && !m.groundSaid
+                    ? Math.max(d.client.jumpPower.max(d.tx, m.tick), step)
+                    : m.groundSaid && m.newSupported ? step : fallHigh(d, m.tick, d.lastDeltaY, slowFall)) + GLIDE_TOLERANCE;
             if (walkH <= m.accel && m.dy <= walkTop) {
                 best = 0.0;
                 m.walked = true;
                 m.walkFirm = !Double.isNaN(m.looseDrag) && walkH > m.looseAccel;
             }
         }
+        // Water that is gone here may drive it still. It may as well have heard of that, or have flown over it: only what no glide
+        // explains is a swimmer's (whose drag the next move is held to), and what water leaves is a start of the next (inFluid).
+        boolean gone = waterGone(m);
+        if (gone) d.lastFluidMoveTick = d.clientTicks;
         if (best <= 0.0 && drop <= 0.0) {
             if (d.glideViol > 0) d.glideViol--;
             return DropDecision.PASS;
+        }
+        if (gone && swimsOn(m, column)) {
+            m.walked = true; // (m.drag is the water's)
+            return DropDecision.PASS;
+        }
+        if (m.groundSaid && drop <= 0.0 && m.dy >= d.client.jumpPower.min(d.tx, m.tick) * blockJumpFactor(p) - 0.01
+                && m.dy <= d.client.jumpPower.max(d.tx, m.tick) + GLIDE_TOLERANCE
+                && bestH <= (m.sprinting ? SPRINT_JUMP_BOOST : 0.0)) {
+            // A jump off ground that only the client speaks of: honest at times (see groundHeld), so one jump is one report.
+            return Enforcer.handle(p, d, CheckId.FLY, fmt("glide airjump dy=%.3f", m.dy));
         }
         // What this tick hands on is clamped to the physics, so an excess never becomes the next tick's speed.
         if (bestH > 0.0) {
@@ -1817,7 +2257,13 @@ public final class MovementChecks {
         }
         if (bestV > 0.0) m.glideDy = ceiling;
         double over = Math.max(best, drop);
-        d.glideViol = Math.min(d.glideViol + 2, 4 * GLIDE_STREAK);
+        // One shove by someone whom only the client saw there still is one, however long the glide goes on with it. It goes on
+        // sideways and wears off with the glide's drag: what stays, or comes back every tick, is no shove.
+        double aside = bestV > 0.0 || drop > 0.0 ? Double.MAX_VALUE : Math.hypot(m.dx - nearX, m.dz - nearZ);
+        boolean goesOn = over <= PUSH_IN_CROWD && d.glideOverTick == d.clientTicks - 1 && aside <= d.glideOver * GLIDE_WEARS_OFF;
+        d.glideOver = aside;
+        d.glideOverTick = d.clientTicks;
+        if (!goesOn) d.glideViol = Math.min(d.glideViol + 2, 4 * GLIDE_STREAK);
         if (over > GLIDE_HARD_EXCESS || d.glideViol >= GLIDE_STREAK) {
             // Every report pays for a part of the excess, or one tick misjudged would be reported again on each of the dozens
             // it takes a glide to lose that speed. (More of it, or more every time, still takes as many.)
@@ -1876,6 +2322,8 @@ public final class MovementChecks {
      *  which accumulates through drag to about twice that. */
     private static final double PUSH_PER_ENTITY = 0.1;
     private static final double PUSH_CAP = 0.3;
+    /** What one of them really gives in a tick: a crowd on one side gives as much as there are in it, beyond that cap too. */
+    private static final double PUSH_IN_CROWD = 0.05, CROWD_MOST = 1.5;
 
     /** How far an entity can be from where the client shows it, and how far back that can be from its last pong. */
     private static final double PUSH_SEARCH = 4.0;
@@ -1883,8 +2331,16 @@ public final class MovementChecks {
     /** Blocks a tick: about what a rocket gives an elytra. */
     private static final double FASTEST_PLAYER = 1.7;
 
+    /** Has this player been teleported since then (a pearl, say)? To the others' clients it may still be where it was. */
+    private static boolean takenAway(Player other, long since) {
+        PlayerData d = PlayerDataRegistry.get(other.getUUID());
+        return d != null && d.lastTeleportSentTick != Long.MIN_VALUE && d.lastTeleportSentTick >= since;
+    }
+
     /** The allowance for shoves by entities that have moved on since: five ticks' worth, back at a tenth of a shove a tick. */
     private static final double TRAIL_PUSH_MAX = 0.5, TRAIL_PUSH_REGAIN = 0.01;
+    /** In a glide next to nothing of a push is there from every place the other may be in, and one that flies along pushes every tick. */
+    private static final double GLIDE_PUSH_REGAIN = 0.03;
 
     /**
      * How far the entities overlapping the player could have shoved them towards {@code (dirX, dirZ)} this tick. An
@@ -1903,13 +2359,14 @@ public final class MovementChecks {
         long view = m.d.viewTick();
         long from = (view == Long.MIN_VALUE ? m.tick - 20 : view) - PUSH_VIEW_TICKS;
         long to = view == Long.MIN_VALUE ? m.tick : Math.min(m.tick, view + 2);
-        double push = 0.0, trail = 0.0;
+        double push = 0.0, trail = 0.0, strongest = 0.0, crowd = 0.0, crowdTrail = 0.0;
         double[] most = {0.0}, least = {0.0};
+        m.shover = -1;
         List<Entity> around = m.p.level().getEntities(m.p, swept.inflate(PUSH_SEARCH), e -> !(e instanceof Player) && pushesOthers(e));
         // Where the client saw them is half a second ago: on an elytra that is ten blocks and more from here.
         double far = PUSH_SEARCH + FASTEST_PLAYER * Math.max(0L, m.tick - from);
         for (Player other : m.p.level().players()) {
-            if (other != m.p && other.distanceToSqr(m.p) < far * far && pushesOthers(other)) around.add(other);
+            if (other != m.p && (other.distanceToSqr(m.p) < far * far || takenAway(other, from)) && pushesOthers(other)) around.add(other);
         }
         for (Entity e : around) {
             double width = e.getBbWidth(), half = width * 0.5, height = e.getBbHeight();
@@ -1934,14 +2391,30 @@ public final class MovementChecks {
             if (here < 1.0 && EntityHistory.visit(e, from, to, shove) == EntityHistory.Visit.NO_DATA) {
                 EntityHistory.visit(e, Math.max(from, view), to, shove);
             }
+            if (m.gliding && most[0] > here && shovedOnBy(e, m, ux, uz)) most[0] = here;
             push += PUSH_PER_ENTITY * here;
+            crowd += PUSH_IN_CROWD * here;
+            crowdTrail += PUSH_IN_CROWD * (most[0] - here);
+            if (most[0] > strongest) {
+                strongest = most[0];
+                m.shover = e.getId();
+            }
             trail += PUSH_PER_ENTITY * (most[0] - here);
-            if (push >= PUSH_CAP) break;
+            if (crowd >= CROWD_MOST) break;
         }
-        push = Math.min(PUSH_CAP, push);
-        m.trail = Math.min(Math.min(trail, PUSH_CAP - push), Math.max(0.0, m.d.trailPush));
+        push = Math.max(crowd, Math.min(PUSH_CAP, push));
+        m.trail = Math.min(Math.min(trail, Math.max(PUSH_CAP, crowd + crowdTrail) - push), Math.max(0.0, m.d.trailPush));
         return push + m.trail;
     }
+
+    /** Has this one just been shoved that way itself, by the player? Then it was in front, not behind: only one of two is pushed on. */
+    private static boolean shovedOnBy(Entity e, Move m, double ux, double uz) {
+        if (!(e instanceof ServerPlayer)) return false;
+        PlayerData o = PlayerDataRegistry.get(e.getUUID());
+        return o != null && o.shovedBy == m.p.getId() && m.tick - o.shovedTick <= SHOVED_TICKS && o.shovedX * ux + o.shovedZ * uz > 0.0;
+    }
+
+    private static final int SHOVED_TICKS = 5;
 
     /** Entity#push over a distance of {@code away}: the root of it, and at most 1.2 (a diagonal) of that along any line. */
     private static double shove(double away) {
@@ -1968,18 +2441,53 @@ public final class MovementChecks {
     private static double floorRebound(Move m) {
         double r = m.d.client.bounciness.max(m.d.tx, m.tick);
         if (r <= 0.0) return 0.0;
-        return r * (Math.max(m.d.fall1, m.d.fall2) + 2.0 * m.d.client.gravity.max(m.d.tx, m.tick));
+        return r * hitWith(m);
     }
 
     /** The same for a floor that bounces (slime, beds): it hands back its share of the whole fall, however long. */
     private static double blockRebound(Move m) {
+        return blockBounce(m) * hitWith(m);
+    }
+
+    /** The most of a fall that a block the last move can have come down on hands back. */
+    private static double blockBounce(Move m) {
         Level level = m.p.level();
         double[] most = {0.0};
-        anyBlockIn(level, underFeet(m.prevBox), (pos, s) -> {
-            most[0] = Math.max(most[0], s.getBounceRestitution(level, pos, m.p));
-            return false;
-        });
-        return most[0] * (Math.max(m.d.fall1, m.d.fall2) + 2.0 * m.d.client.gravity.max(m.d.tx, m.tick));
+        for (AABB feet : landedOver(m)) {
+            anyBlockIn(level, underFeet(feet), (pos, s) -> {
+                most[0] = Math.max(most[0], s.getBounceRestitution(level, pos, m.p));
+                return false;
+            });
+            BlockChanges.anyGone(level, underFeet(feet), sinceLastMove(m, HELD_BY_GONE_TICKS), m.p.getId(), m.d.clientTicks, (pos, s) -> {
+                most[0] = Math.max(most[0], s.getBounceRestitution(level, pos, m.p));
+                return false;
+            });
+            most[0] = Math.max(most[0], m.d.refusedBounce(underFeet(feet)));
+        }
+        return most[0];
+    }
+
+    /**
+     * The most speed the player can have come down with: that of the last falls, or of a push down with the last move or this one
+     * (the client sends nothing for a tick in which the floor stops all of it).
+     */
+    private static double hitWith(Move m) {
+        double fall = Math.max(m.d.fall1, m.d.fall2) + 2.0 * m.d.client.gravity.max(m.d.tx, m.tick);
+        return Math.max(fall, Math.max(m.d.pushedDown, m.prevGround ? sentDown(m) : 0.0));
+    }
+
+    /** How fast a push that may have come with this move sent the player down. */
+    private static double sentDown(Move m) {
+        return m.pushes.length == 0 ? 0.0 : Math.max(0.0, -lowestDy(m, m.d.earnedDy));
+    }
+
+    /**
+     * Where the last move can have come down: where it ended, or right above that spot where it began. Vanilla moves up and down first
+     * and sideways after, so what threw the player up may be behind it by the end of the same move.
+     */
+    private static AABB[] landedOver(Move m) {
+        AABB from = m.d.lastStartBox;
+        return from == null ? new AABB[] {m.prevBox} : new AABB[] {m.prevBox, from.move(0.0, m.prevBox.minY - from.minY, 0.0)};
     }
 
     /** What a wall took of a glide's velocity (see {@link #glideCarries}). */
@@ -2000,6 +2508,38 @@ public final class MovementChecks {
     private static boolean flushAgainst(ServerPlayer p, AABB box, double dx, double dz) {
         if (dx == 0.0 && dz == 0.0) return false;
         return !p.level().noCollision(p, box.deflate(0.0, INSIDE_BLOCK_EPS, 0.0).move(Math.signum(dx) * STOP_CONTACT, 0.0, Math.signum(dz) * STOP_CONTACT));
+    }
+
+    /**
+     * Did the last move end against something in that direction (along one axis)? A wall that the same blast took as pushes this
+     * move was one to it, if the move ended right at its face: past that, there was none to the client either. So is a block of its
+     * own that the server refused. (One axis goes after the other: a post that stopped the one can be left behind with the other.)
+     */
+    private static boolean ranInto(Move m, double dx, double dz) {
+        if (dx == 0.0 && dz == 0.0) return false;
+        long since = sinceLastMove(m, HELD_BY_GONE_TICKS);
+        AABB to = upright(m, m.prevBox), from = m.d.lastStartBox;
+        // (The last move was made with the body from before it: whoever began to sneak in it ran into this standing.)
+        if (from != null && from.getYsize() > to.getYsize() + CONTACT) to = new AABB(to.minX, to.minY, to.minZ, to.maxX, to.minY + from.getYsize(), to.maxZ);
+        if (stoodAgainst(m.p, m.d, to, dx, dz, since)) return true;
+        if (from == null || Math.abs(from.minX - to.minX) > LONGEST_PASS || Math.abs(from.minZ - to.minZ) > LONGEST_PASS) return false;
+        AABB way = dx != 0.0 ? new AABB(to.minX, to.minY, Math.min(from.minZ, to.minZ), to.maxX, to.maxY, Math.max(from.maxZ, to.maxZ))
+                : new AABB(Math.min(from.minX, to.minX), to.minY, to.minZ, Math.max(from.maxX, to.maxX), to.maxY, to.maxZ);
+        return stoodAgainst(m.p, m.d, way.deflate(dx != 0.0 ? 0.0 : FLUSH, 0.0, dz != 0.0 ? 0.0 : FLUSH), dx, dz, since);
+    }
+
+    /** Past this a move is not looked at for posts along the way. */
+    private static final double LONGEST_PASS = 4.0;
+
+    /** Is there something right against this box in that direction (along one axis), or was there since {@code since}, for its client? */
+    private static boolean stoodAgainst(ServerPlayer p, PlayerData d, AABB box, double dx, double dz, long since) {
+        if (dx == 0.0 && dz == 0.0) return false;
+        if (flushAgainst(p, box, dx, dz)) return true;
+        AABB beyond = box.deflate(0.0, INSIDE_BLOCK_EPS, 0.0).move(Math.signum(dx) * STOP_CONTACT, 0.0, Math.signum(dz) * STOP_CONTACT);
+        Direction.Axis axis = dx != 0.0 ? Direction.Axis.X : Direction.Axis.Z;
+        double face = dx + dz > 0.0 ? box.max(axis) : box.min(axis);
+        Predicate<AABB> stops = b -> b.intersects(beyond) && Math.abs((dx + dz > 0.0 ? b.min(axis) : b.max(axis)) - face) <= STOP_CONTACT;
+        return BlockChanges.openedSince(p.level(), beyond, since, p.getId(), stops) || d.anyRefusedLastTick(stops);
     }
 
     /** Something a bouncy player may have rebounded from when this move started. */
@@ -2055,6 +2595,14 @@ public final class MovementChecks {
     private static final double BANK_HOP = 0.3;
     /** The steepest a vanilla player rises inside water: jumpOutOfFluid's 0.3, swimming up, or bubble columns. */
     private static final double WATER_RISE_LIMIT = 0.34;
+    /** The fastest a bubble column lifts anyone inside it ({@code Entity#onInsideBubbleColumn}). */
+    private static final double COLUMN_RISE = 0.7;
+    /** What every top cell of one, with air above, adds to that ({@code Entity#onAboveBubbleColumn}): up to four at once, where four columns meet. */
+    private static final double COLUMN_TOP = 0.1;
+    /** The most speed that gives. */
+    private static final double COLUMN_THROW = 1.8;
+    /** The most that one over magma pulls down with ({@code Entity#onAboveBubbleColumn}). */
+    private static final double COLUMN_DRAG = 0.9;
 
     /**
      * What holding jump makes of a rise of {@code last} in water ({@code LivingEntity#jumpInFluid}, {@code #travelInWater}). A
@@ -2065,10 +2613,72 @@ public final class MovementChecks {
         return m.sprinting || m.p.isSwimming() || m.d.maySwim ? up + (1.0 - up) * 0.06 : up;
     }
 
+    /**
+     * The fastest a bubble column that has gone here still lifts whoever hasn't heard of that, or 0: 0.7, a tenth more for each of its top
+     * cells ({@code Entity#onAboveBubbleColumn}), and what jump and a swimmer's look add before the next move.
+     */
+    private static double endedColumnRise(Move m) {
+        long since = sinceLastMove(m, HELD_BY_GONE_TICKS);
+        if (!BlockChanges.columnEndedSince(m.p.level(), m.lastSwept(), since, m.p.getId())) return 0.0;
+        double up = Math.max(COLUMN_RISE, columnThrow(m)) + SWIM_UP * m.d.client.swimSpeed.max(m.d.tx, m.tick);
+        return m.sprinting || m.p.isSwimming() || m.d.maySwim ? up + Math.max(0.0, 1.0 - up) * 0.06 : up;
+    }
+
+    /**
+     * The most speed up that the top of a bubble column, here or just gone, can have left the player with, or 0. Its cells act on whatever
+     * the last move touched, one after the other from below: 0.7 at the most from those inside, then a tenth for each top cell. The
+     * move out of it ends the same way: 0.8 of its speed, and a tenth for each again.
+     */
+    private static double columnThrow(Move m) {
+        Level level = m.p.level();
+        AABB swept = m.lastSwept();
+        int[] tops = {BlockChanges.columnTopsEndedSince(level, swept, sinceLastMove(m, HELD_BY_GONE_TICKS), m.p.getId())};
+        anyBlockIn(level, swept, (pos, s) -> {
+            if (s.is(Blocks.BUBBLE_COLUMN) && !s.getValue(net.minecraft.world.level.block.BubbleColumnBlock.DRAG_DOWN)
+                    && level.getBlockState(pos.above()).getFluidState().isEmpty()) tops[0]++;
+            return false;
+        });
+        if (tops[0] == 0) return 0.0;
+        double add = COLUMN_TOP * tops[0], inside = COLUMN_RISE + add;
+        return Math.min(COLUMN_THROW, Math.max(inside, (inside + SWIM_UP) * 0.8 + add));
+    }
+
     /** What {@link #risen} comes to in the end: 0.2 a tick, and 0.39 for a swimmer. */
     private static double steadyRise(Move m) {
         double still = risen(m, 0.0);
         return still / (1.0 - (risen(m, 1.0) - still));
+    }
+
+    /** What each level of Levitation comes to in the end, a tick ({@code LivingEntity#travelInAir}). */
+    private static final double LEVITATION_RISE = 0.05;
+
+    /**
+     * The most a move that no model judges can have risen by: a jump, a step, a push, what the last move goes on with, or what the
+     * thing it was in or on gives back.
+     */
+    private static double mostHandedOver(Move m) {
+        PlayerData d = m.d;
+        double cap = Math.max(Math.max(d.client.jumpPower.max(d.tx, m.tick), 0.6), maxVelocityY(m));
+        cap = Math.max(cap, fallHigh(d, m.tick, d.lastDeltaY, d.client.gravity.min(d.tx, m.tick)));
+        if (m.inWater) cap = Math.max(cap, risen(m, d.lastDeltaY));
+        cap = Math.max(cap, LEVITATION_RISE * d.client.levitation.max(d.tx, m.tick)); // (a map's jump pads throw as high as they like)
+        if (m.dy > cap) {
+            double back = Math.max(blockRebound(m), floorRebound(m));
+            cap = Math.max(cap, back);
+            for (ClientState.Velocity v : m.pushes) if (v.add) cap = Math.max(cap, back + v.y);     // a blast on top of the bounce
+        }
+        return Math.max(cap, m.extraDyCap);
+    }
+
+    /** Nothing to go by for how fast this move falls or rises — but not even powder snow makes more than half as much again of a rise. */
+    private static DropDecision unjudged(Move m) {
+        PlayerData d = m.d;
+        if (m.dy <= 0.6) return DropDecision.PASS;
+        double most = Math.max(mostHandedOver(m), d.client.stepHeight.max(d.tx, m.tick)) * SNOW_LIFT + AIR_JUMP_EXCESS;
+        if (m.dy <= most || d.client.levitation.any(d.tx, m.tick) || m.dy <= endedColumnRise(m) + AIR_JUMP_EXCESS || pistonNearby(m)) {
+            return DropDecision.PASS;
+        }
+        return Enforcer.handle(m.p, d, CheckId.FLY, fmt("leap dy=%.3f max=%.3f", m.dy, most));
     }
 
     private static DropDecision vertical(Move m) {
@@ -2081,6 +2691,8 @@ public final class MovementChecks {
                 double limit = Math.max(Math.max(Math.max(WATER_RISE_LIMIT, steadyRise(m)), risen(m, d.lastDeltaY)), maxVelocityY(m));
                 if (m.prevGround) limit = Math.max(limit, Math.max(d.client.jumpPower.max(d.tx, m.tick),
                         d.client.stepHeight.max(d.tx, m.tick)));
+                // (Without its soul sand a bubble column is plain water; it still carries whoever hasn't heard of that.)
+                if (m.dy > limit + 0.01) limit = Math.max(limit, endedColumnRise(m));
                 if (m.dy > limit + 0.01 && !pistonNearby(m)) {
                     d.liquidViol += 2;
                     if (d.liquidViol >= SPEED_STREAK) {
@@ -2097,7 +2709,7 @@ public final class MovementChecks {
         }
         if (m.verticalModifier) {
             d.resetAirState();
-            return m.geyserOnly ? geyser(m) : DropDecision.PASS;
+            return m.geyserOnly ? geyser(m) : unjudged(m);
         }
         if (m.prevGround && !m.groundSaid) {
             d.resetAirState();
@@ -2113,7 +2725,7 @@ public final class MovementChecks {
         PlayerData d = m.d;
         double limit = Math.max(Math.max(m.geyser, maxVelocityY(m)),
                 fallHigh(d, m.tick, d.lastDeltaY, d.client.gravity.min(d.tx, m.tick)));
-        if (m.prevGround) limit = Math.max(limit, Math.max(d.client.jumpPower.max(d.tx, m.tick), floorRebound(m)));
+        if (m.prevGround) limit = Math.max(limit, Math.max(d.client.jumpPower.max(d.tx, m.tick), Math.max(floorRebound(m), blockRebound(m))));
         if (m.newSupported) limit = Math.max(limit, d.client.stepHeight.max(d.tx, m.tick));
         if (m.dy <= limit + AIR_JUMP_EXCESS || pistonNearby(m)) return DropDecision.PASS;
         return Enforcer.handle(m.p, d, CheckId.FLY, fmt("geyser dy=%.3f max=%.3f", m.dy, limit));
@@ -2124,8 +2736,8 @@ public final class MovementChecks {
         double gravity = m.d.client.gravity.min(m.d.tx, m.tick);
         double carried = fallHigh(m.d, m.tick, m.d.lastDeltaY, gravity);
         double climb = fallHigh(m.d, m.tick, CLIMB_PUSH, gravity);
-        double jump = m.prevGround ? Math.max(m.d.client.jumpPower.max(m.d.tx, m.tick), floorRebound(m)) : 0.0;
-        double hop = m.leftFluid && adjacentWall(m.p, m.prevBox) ? BANK_HOP : 0.0;
+        double jump = m.prevGround ? Math.max(m.d.client.jumpPower.max(m.d.tx, m.tick), Math.max(floorRebound(m), blockRebound(m))) : 0.0;
+        double hop = m.leftFluid && atBank(m) ? BANK_HOP : 0.0;
         double allowed = Math.max(Math.max(carried, climb), Math.max(Math.max(jump, hop), maxVelocityY(m))) + FLY_TOLERANCE;
         if (m.dy > allowed && !pistonNearby(m)) {
             m.d.climbViol += 2;
@@ -2150,11 +2762,17 @@ public final class MovementChecks {
         PlayerData d = m.d;
         double jump = d.client.jumpPower.max(d.tx, m.tick);
         double limit = Math.max(Math.max(jump, floorRebound(m)), maxVelocityY(m)) + 0.01;
+        if (m.dy > limit) {
+            double back = blockRebound(m);
+            limit = Math.max(limit, back + 0.01);
+            if (back > 0.0) for (ClientState.Velocity v : m.pushes) if (v.add) limit = Math.max(limit, back + v.y + 0.01); // (a blast on top)
+        }
         // Not on the ground after all: still rising, past a block that is only close.
         if (m.maybeAir) limit = Math.max(limit, fallHigh(d, m.tick, d.lastDeltaY, d.client.gravity.min(d.tx, m.tick)) + swimUp(m) + FLY_TOLERANCE);
+        double jumped = limit;
         boolean step = m.newSupported;
         if (step) limit = Math.max(limit, d.client.stepHeight.max(d.tx, m.tick) + 0.01);
-        if (m.dy <= limit) return DropDecision.PASS;
+        if (m.dy <= limit || snowLifted(m, jumped)) return DropDecision.PASS;
         if (Config.exemptBouncables() && overBounceSource(m.p, m.prevBox)) return DropDecision.PASS;
         if (pistonNearby(m)) return DropDecision.PASS;
         return step
@@ -2171,7 +2789,7 @@ public final class MovementChecks {
         // The first ticks after a fluid or a ladder carry that physics' last push; not this model's to judge.
         if (m.carryingSpecial) {
             d.flyHang = Math.max(0, d.flyHang - 1);
-            return DropDecision.PASS;
+            return unjudged(m);
         }
         m.verticalJudged = true;
 
@@ -2190,11 +2808,23 @@ public final class MovementChecks {
         boolean held = bodyChanged(m);
         if (held) {
             predHigh = Math.max(predHigh, Math.max(risen(m, base), fallHigh(d, m.tick, CLIMB_PUSH, gLow)));
-            if (adjacentWall(p, m.prevBox)) predHigh = Math.max(predHigh, BANK_HOP + SWIM_UP);
+            if (atBank(m)) predHigh = Math.max(predHigh, BANK_HOP + SWIM_UP);
         }
+        // What held it on the last move, and had gone here by then, let go of it with this: 0.8 of its speed (water), or nothing at all.
+        if (m.leftFluid) {
+            predHigh = Math.max(predHigh, base * 0.8);
+            predLow = Math.min(predLow, base * 0.8 - gHigh / 16.0);
+        }
+        if (d.lastHeld) {
+            predHigh = Math.max(predHigh, fallHigh(d, m.tick, 0.0, gLow));
+            predLow = Math.min(predLow, fallLow(d, m.tick, 0.0, gHigh));
+        }
+        double column = m.dy > predHigh ? endedColumnRise(m) : 0.0; // (a sponge took the water of a bubble column)
+        if (column > 0.0) predHigh = Math.max(predHigh, column); // (0 is "there was none", not "may stay where it is")
         double[] hi = {predHigh}, lo = {predLow};
         for (ClientState.Velocity v : m.pushes) applyVerticalHypothesis(v, predHigh, predLow, hi, lo);
         predHigh = held ? Math.max(predHigh, hi[0] + SWIM_UP) : hi[0];
+        if (held && m.dy > predHigh + FLY_TOLERANCE && predHigh > 0.0 && snowLifted(m, predHigh)) predHigh = m.dy;
         predLow = lo[0];
 
         // A client standing in a chunk it hasn't received sets its vertical velocity to -0.1, which drag makes a
@@ -2213,7 +2843,7 @@ public final class MovementChecks {
         double stepHeight = d.client.stepHeight.max(d.tx, m.tick);
         boolean landing = (m.ySupported || m.newSupported) && m.dy <= stepHeight + 0.01
                 && (predLow <= 0.0 || m.dy <= predHigh + FLY_TOLERANCE);
-        double excess = landing ? 0.0 : m.dy - predHigh;
+        double excess = landing || m.onOwn ? 0.0 : m.dy - predHigh;
         if (excess > FLY_TOLERANCE && pistonNearby(m)) excess = 0.0;
 
         // Running total of velocity gravity did not supply, drained by the tolerance on every conforming tick.
@@ -2411,6 +3041,10 @@ public final class MovementChecks {
     private static DropDecision velocity(Move m) {
         PlayerData d = m.d;
         DropDecision dec = DropDecision.PASS;
+        // (Taken in an earlier move, says this one: but none of them looked like it.)
+        for (ClientState.Velocity s : m.skipped) {
+            if (!s.shown && s.judge && !s.exempted && !s.unwatched && s.horizontal() >= KB_MIN_SPEED) dec = dec.or(pushEscaped(m.p, d, s, true));
+        }
         ClientState.Velocity v = m.appliedNow;
         if (v != null) {
             double vh = v.horizontal();
@@ -2428,17 +3062,17 @@ public final class MovementChecks {
             // bound is simply one tick further along. Further back than that, the ticks in between were not
             // watched for it (they fitted well enough without), so how much of it is left is anyone's guess —
             // a player running into the hit on the ground has none after two — and it is not judged.
-            boolean placed = !v.seenUncertain || v.ambiguousFromClientTick == Long.MIN_VALUE
-                    || d.clientTicks - v.ambiguousFromClientTick <= 1;
+            boolean placed = placed(d, v);
             if (v.seenUncertain) {
                 // What was left after that move was worked out on that move, with its ground, its input and its
                 // attack slowdown — not this one's: a player who hit back while running into the push on the
                 // ground has almost none of it left, where this tick's (airborne) numbers would say most of it.
-                along0 = Math.min(along0, Double.isNaN(v.leastIfEarlier)
-                        ? Math.max(0.0, (along0 - mostAccel(m)) * lastDrag) : v.leastIfEarlier);
+                along0 = Math.min(along0, (Double.isNaN(v.leastIfEarlier)
+                        ? Math.max(0.0, (along0 - mostAccel(m)) * lastDrag) : v.leastIfEarlier) * (heldBySlime(m) ? SLIME_LEAST : 1.0));
             }
             d.kbActive = vh >= KB_MIN_SPEED && v.judge && placed;
-            if (vh >= KB_MIN_SPEED && !v.exempted) dec = dec.or(heldPushes(m, v, !d.kbActive));
+            if (vh >= KB_MIN_SPEED) d.pushedAt = d.clientTicks;
+            if (vh >= KB_MIN_SPEED && !v.exempted) dec = dec.or(heldPushes(m.p, d, v, !d.kbActive, m.verticalModifier && !m.geyserOnly || m.carryingSpecial));
             if (Config.logDetections()) {
                 // Not a detection: the start of a knockback window, so a later "velocity" line can be read.
                 LOGGER.info("[Sentinel] push {} v=({},{},{}){} judged={} placed={} waited={} from={} ct={}",
@@ -2450,6 +3084,17 @@ public final class MovementChecks {
             d.kbTicks = 0;
             d.kbSpeed = along0;
             d.kbInitial = along0;
+            d.kbShed = v.add ? Double.NaN : vh - along0;
+            d.kbRestX = Math.abs(v.x);
+            d.kbRestZ = Math.abs(v.z);
+            double all = vh;
+            if (v.add) {
+                double sx = Math.signum(v.x), sz = Math.signum(v.z);
+                d.kbRestX += Math.min(carriedAlong(m, sx, 0.0) * m.carryScale * lastDrag, m.boostAlong(sx, 0.0));
+                d.kbRestZ += Math.min(carriedAlong(m, 0.0, sz) * m.carryScale * lastDrag, m.boostAlong(0.0, sz));
+                all += Math.min(carriedAlong(m, d.kbDirX, d.kbDirZ) * m.carryScale * lastDrag, m.boostAlong(d.kbDirX, d.kbDirZ));
+            }
+            d.kbGiven = Math.max(0.0, all - along0);
             d.kbMoved = 0.0;
             d.kbLeast = 0.0;
             if (!v.add && v.y > 0.1 && !v.seenUncertain && v.judge) dec = verticalKnockback(m, v);
@@ -2458,24 +3103,37 @@ public final class MovementChecks {
 
         // States in which a push is legitimately absorbed or redirected: climbables clamp horizontal speed to
         // 0.15, fluids and cobwebs have their own drag, soul sand and honey take most of it every tick, a wall or
-        // a solid entity stops it dead, sneaking stops at an edge.
+        // a solid entity stops what runs into it dead, sneaking stops at an edge.
         if (m.climbable || m.inWater || m.inLava || m.inOtherFluid || m.verticalModifier || m.slowPossible
-                || takesPush(m) || blockedTowards(m.p, m.newBox, d.kbDirX, d.kbDirZ)
-                || stoppedOn(m, Direction.Axis.X, d.kbDirX) || stoppedOn(m, Direction.Axis.Z, d.kbDirZ) || pistonNearby(m)
-                || (m.p.isShiftKeyDown() && backsOff(m) && edgeAhead(m, d.kbDirX, d.kbDirZ))) {
+                || takesPush(m) || pistonNearby(m) || !leftByWalls(m)
+                || (m.p.isShiftKeyDown() && backsOff(m) && (edgeAhead(m, d.kbDirX, d.kbDirZ) || !leftByEdge(m))) || !leftByOwnBlock(m)) { // (where to is up to what it ran with, too)
             d.kbActive = false;
             return dec;
         }
 
-        if (d.possiblySlowed) d.kbSpeed *= 0.6;
+        if (d.possiblySlowed) {
+            d.kbSpeed *= 0.6;
+            d.kbShed *= 0.6;
+            followRest(d, 0.6);
+        }
+        if (d.kbTicks > 0 && heldBySlime(m)) {
+            d.kbSpeed *= SLIME_LEAST;
+            d.kbShed *= SLIME_LEAST;
+            followRest(d, SLIME_LEAST);
+        }
         double along = m.dx * d.kbDirX + m.dz * d.kbDirZ;
-        double least = d.kbSpeed - mostAccel(m) - (m.takeoff ? SPRINT_JUMP_BOOST : 0.0) - crowdPush(m, -d.kbDirX, -d.kbDirZ);
+        double shed = mostAccel(m) + (m.takeoff ? SPRINT_JUMP_BOOST : 0.0) + crowdPush(m, -d.kbDirX, -d.kbDirZ);
+        double least = d.kbSpeed - shed;
         boolean spent = least <= 0.0;
         if (!spent) {
             d.kbMoved += along;
             d.kbLeast += least;
-            // Where the two readings of the ground disagree, the one that sheds more of the push is the bound.
-            d.kbSpeed = least * (Double.isNaN(m.dragAlt) ? m.drag : Math.min(m.drag, m.dragAlt));
+            // Where the readings of the ground disagree, the one that sheds more of the push is the bound.
+            double keep = leastKept(m);
+            d.kbSpeed = least * keep;
+            d.kbShed = (d.kbShed + shed) * keep;
+            d.kbGiven += shed;
+            followRest(d, keep);
             d.kbTicks++;
         }
 
@@ -2490,11 +3148,113 @@ public final class MovementChecks {
         return dec;
     }
 
+    /**
+     * Take what a wall stopped off the push that is followed: vanilla stops one axis at a time, and the rest goes on along the wall.
+     * What the player may have done against the push is taken to have been against that rest alone. False: nothing is left to judge.
+     */
+    private static boolean leftByWalls(Move m) {
+        PlayerData d = m.d;
+        AABB to = upright(m, m.newBox);
+        boolean x = stoppedOn(m, Direction.Axis.X, d.kbDirX) || d.kbDirX != 0.0 && blockedTowards(m.p, to, d.kbDirX, 0.0);
+        boolean z = stoppedOn(m, Direction.Axis.Z, d.kbDirZ) || d.kbDirZ != 0.0 && blockedTowards(m.p, to, 0.0, d.kbDirZ);
+        if (!x && !z) return !blockedTowards(m.p, to, d.kbDirX, d.kbDirZ); // (a corner is in the way of neither alone)
+        if (x && z || Double.isNaN(d.kbShed)) return false;
+        double left = Math.abs(x ? d.kbDirZ : d.kbDirX) * (d.kbSpeed + d.kbShed) - d.kbShed;
+        if (left < (d.kbTicks == 0 ? KB_MIN_SPEED : 1.0e-6)) return false;
+        follow(d, left, x, z);
+        return true;
+    }
+
+    /** The same for an edge that a sneaker is held back from. */
+    private static boolean leftByEdge(Move m) {
+        return leftAlong(m, m.heldX, m.heldZ);
+    }
+
+    /** The same for the axes on which the client has pushed itself out of a block that only it has. */
+    private static boolean leftByOwnBlock(Move m) {
+        int out = pushedOut(m);
+        return leftAlong(m, (out & 1) != 0, (out & 2) != 0);
+    }
+
+    /**
+     * Whoever is put back (a correction, a teleport) into a block that only its client shows, a click the server ignored or refused,
+     * is pushed out of it by its own client ({@code LocalPlayer#moveTowardsClosestSpace}): the speed along one axis or both is
+     * 0.1 then, towards the nearest side that is free, whatever a push had made of it. 1: x moved like that, 2: z.
+     */
+    private static int pushedOut(Move m) {
+        AABB b = m.prevBox;
+        if (!m.d.refusedSolid(b.deflate(1.0e-7))) return 0;
+        double x = (b.minX + b.maxX) * 0.5, z = (b.minZ + b.maxZ) * 0.5, w = (b.maxX - b.minX) * 0.35, vx = Double.NaN, vz = Double.NaN;
+        for (int k = 0; k < 4; k++) {
+            double cx = k < 2 ? x - w : x + w, cz = k == 0 || k == 3 ? z + w : z - w;
+            int bx = Mth.floor(cx), bz = Mth.floor(cz);
+            if (!smothers(m, b, bx, bz)) continue;
+            Direction out = null;
+            double closest = Double.MAX_VALUE;
+            for (Direction side : new Direction[] {Direction.WEST, Direction.EAST, Direction.NORTH, Direction.SOUTH}) {
+                double at = side.getAxis() == Direction.Axis.X ? cx - bx : cz - bz;
+                double far = side.getAxisDirection() == Direction.AxisDirection.POSITIVE ? 1.0 - at : at;
+                if (far < closest && !smothers(m, b, bx + side.getStepX(), bz + side.getStepZ())) {
+                    closest = far;
+                    out = side;
+                }
+            }
+            if (out == null) continue;
+            if (out.getAxis() == Direction.Axis.X) vx = 0.1 * out.getStepX();
+            else vz = 0.1 * out.getStepZ();
+        }
+        // (Its own steps can hold that up or double it. But whoever claims to walk against it, and so to stand still, is not let off.)
+        double least = 0.05, most = 0.1 + mostAccel(m) + 0.01;
+        return (within(m.dx * Math.signum(vx), least, most) ? 1 : 0) | (within(m.dz * Math.signum(vz), least, most) ? 2 : 0);
+    }
+
+    private static boolean within(double v, double least, double most) {
+        return v >= least && v <= most; // (never for NaN)
+    }
+
+    /** {@code LocalPlayer#suffocatesAt}, with the blocks that only the client has. */
+    private static boolean smothers(Move m, AABB b, int x, int z) {
+        AABB area = new AABB(x, b.minY, z, x + 1.0, b.maxY, z + 1.0).deflate(1.0e-7);
+        return m.d.refusedSolid(area) || m.p.level().collidesWithSuffocatingBlock(m.p, area);
+    }
+
+    private static boolean leftAlong(Move m, boolean noX, boolean noZ) {
+        PlayerData d = m.d;
+        boolean x = noX && d.kbDirX != 0.0, z = noZ && d.kbDirZ != 0.0;
+        if (!x && !z) return true;
+        double left = x && z ? 0.0 : (x ? d.kbRestZ : d.kbRestX) - d.kbGiven;
+        if (left < (d.kbTicks == 0 ? KB_MIN_SPEED : 1.0e-6)) return false;
+        follow(d, left, x, z);
+        return true;
+    }
+
+    /** From here on only what is left along one axis is followed. */
+    private static void follow(PlayerData d, double left, boolean noX, boolean noZ) {
+        d.kbSpeed = left;
+        d.kbDirX = noX ? 0.0 : Math.signum(d.kbDirX);
+        d.kbDirZ = noZ ? 0.0 : Math.signum(d.kbDirZ);
+        if (noX) d.kbRestX = 0.0;
+        if (noZ) d.kbRestZ = 0.0;
+    }
+
+    private static void followRest(PlayerData d, double keep) {
+        d.kbRestX *= keep;
+        d.kbRestZ *= keep;
+        d.kbGiven *= keep;
+    }
+
     /** The last move along {@code (x, z)}, less what a wall it ended against took of that. */
     private static double carriedAlong(Move m, double x, double z) {
+        double held = heldBySlime(m) ? SLIME_LEAST : 1.0;
         double ax = m.d.lastDx * x, az = m.d.lastDz * z;
-        if (ax > 0.0 && flushAgainst(m.p, m.prevBox, m.d.lastDx, 0.0)) ax = 0.0;
-        if (az > 0.0 && flushAgainst(m.p, m.prevBox, 0.0, m.d.lastDz)) az = 0.0;
+        ax = Math.min(ax, ax * held);
+        az = Math.min(az, az * held);
+        if (!Double.isNaN(m.d.heldBackDx)) {
+            ax = Math.min(ax, m.d.heldBackDx * x);
+            az = Math.min(az, m.d.heldBackDz * z);
+        }
+        if (ax > 0.0 && ranInto(m, m.d.lastDx, 0.0)) ax = 0.0;
+        if (az > 0.0 && ranInto(m, 0.0, m.d.lastDz)) az = 0.0;
         return ax + az;
     }
 
@@ -2509,18 +3269,55 @@ public final class MovementChecks {
 
     /** Ticks a client may still be held by what has gone, if it had not heard at the end of its last tick. */
     private static final int HELD_BY_GONE_TICKS = 12;
+    /** The same for what a player sticks in, which also eats the push that came with its end. */
+    private static final int STUCK_BY_GONE_TICKS = 20;
 
     /**
      * Has something that held the player's body gone without the client having heard yet? The blast that pushes a player
      * also takes the web or the water that held them; the push reaches the client first, and the web still eats it.
      */
     private static boolean bodyChanged(Move m) {
+        return bodyChanged(m, HELD_BY_GONE_TICKS);
+    }
+
+    private static boolean bodyChanged(Move m, int ticks) {
         // What holds the body in this move held it at the end of the client's tick before (Entity#makeStuckInBlock), and goes by
         // what it had heard of by then: several pings can have come in since, all at once after a stall. (Whoever holds its pongs
         // back for this gains a second at most, and only where something held it that others took away.)
-        long since = m.uncertainSince(), before = m.d.ackClientTicksAgo(0);
-        if (before != Long.MIN_VALUE) since = Math.min(since, Math.max(before, m.tick - HELD_BY_GONE_TICKS) - 1);
-        return BlockChanges.releasedSince(m.p.level(), m.prevBox.deflate(TOUCHES), since, m.p.getId(), m.d.clientTicks);
+        return BlockChanges.releasedSince(m.p.level(), m.prevBox.deflate(TOUCHES), sinceLastMove(m, ticks), m.p.getId(), m.d.clientTicks);
+    }
+
+    /** Changes from this server tick on may have been news to the client at the end of its last tick; at most {@code ticks} ago. */
+    private static long sinceLastMove(Move m, int ticks) {
+        return sinceLastMove(m.d, m.tick, ticks);
+    }
+
+    private static long sinceLastMove(PlayerData d, long tick, int ticks) {
+        long since = uncertainSince(d, tick), before = d.ackClientTicksAgo(0);
+        return before == Long.MIN_VALUE ? since : Math.min(since, Math.max(before, tick - ticks) - 1);
+    }
+
+    private static long uncertainSince(PlayerData d, long tick) {
+        long acked = d.tx.ackedTick();
+        return acked == Long.MIN_VALUE ? tick - 40 : acked - 1;
+    }
+
+    /** Powder snow lifts what jumps in it, or is pushed up in it, half as far again ({@code PowderSnowBlock#entityInside}). */
+    private static final double SNOW_LIFT = 1.5;
+
+    /** Client ticks from one such rise to the next: whoever jumped has to sink back to the floor first. */
+    private static final int SNOW_LIFT_AGAIN = 5;
+
+    /**
+     * Was this rise one of up to {@code most} that powder snow made higher, which has just gone here? Being stuck in something ends
+     * the velocity with every move ({@code Entity#move}): nothing of such a rise goes on in the next.
+     */
+    private static boolean snowLifted(Move m, double most) {
+        PlayerData d = m.d;
+        if (m.dy > most * SNOW_LIFT || d.snowLiftTick != Long.MIN_VALUE && d.clientTicks - d.snowLiftTick <= SNOW_LIFT_AGAIN) return false;
+        m.snowLifted = BlockChanges.releasedSince(m.p.level(), m.prevBox.deflate(TOUCHES), sinceLastMove(m, HELD_BY_GONE_TICKS),
+                m.p.getId(), d.clientTicks, s -> s.is(Blocks.POWDER_SNOW));
+        return m.snowLifted;
     }
 
     /**
@@ -2530,7 +3327,7 @@ public final class MovementChecks {
     private static boolean takesPush(Move m) {
         AABB body = m.prevBox.deflate(TOUCHES);
         if (BlockChanges.releasedSince(m.p.level(), body, m.uncertainSince(), m.p.getId(), m.d.clientTicks)) return true;
-        return BlockChanges.stuckSince(m.p.level(), body, m.tick - HELD_BY_GONE_TICKS - 1) && bodyChanged(m);
+        return BlockChanges.stuckSince(m.p.level(), body, m.tick - STUCK_BY_GONE_TICKS - 1) && bodyChanged(m, STUCK_BY_GONE_TICKS);
     }
 
     /** Client ticks a push may sit between its arrival and its ping's pong before it counts as held there. */
@@ -2540,6 +3337,11 @@ public final class MovementChecks {
     private static final int KB_HELD_MAX = 2;
     /** The same share of all the pushes that are remembered. */
     private static final int KB_HELD_ALL = Integer.SIZE, KB_HELD_ALL_MAX = KB_HELD_ALL * KB_HELD_MAX / KB_HELD_WINDOW;
+
+    /** Is it known, to a tick, when the client applied this push? */
+    private static boolean placed(PlayerData d, ClientState.Velocity v) {
+        return !v.seenUncertain || v.ambiguousFromClientTick == Long.MIN_VALUE || d.clientTicks - v.ambiguousFromClientTick <= 1;
+    }
 
     /**
      * A push the client held in flight until it could no longer be judged. A vanilla client applies a push and the
@@ -2552,20 +3354,24 @@ public final class MovementChecks {
      * then, but not all the time: a client makes its own jitter, if it likes. (A web takes the push away with everything
      * else, so there every held one goes unjudged, for no reason of the client's.)
      */
-    private static DropDecision heldPushes(Move m, ClientState.Velocity v, boolean unjudged) {
-        PlayerData d = m.d;
+    private static DropDecision heldPushes(ServerPlayer p, PlayerData d, ClientState.Velocity v, boolean unjudged, boolean stuck) {
         boolean held = v.uncertainFromClientTick != Long.MIN_VALUE
                 && d.clientTicks - v.uncertainFromClientTick >= KB_HELD_TICKS;
         boolean escaped = held && unjudged;
         boolean caught = v.ambiguousFromClientTick != Long.MIN_VALUE && !v.seenFree;
-        if (escaped && caught && (m.verticalModifier && !m.geyserOnly || m.carryingSpecial)) return DropDecision.PASS;
+        if (escaped && caught && stuck) return DropDecision.PASS;
+        return pushEscaped(p, d, v, escaped);
+    }
+
+    /** One more push worth judging: did the client get out of it? Most of them do not get lost by themselves. */
+    private static DropDecision pushEscaped(ServerPlayer p, PlayerData d, ClientState.Velocity v, boolean escaped) {
         d.kbHeldHistory = (d.kbHeldHistory << 1) | (escaped ? 1 : 0);
         int count = Integer.bitCount(d.kbHeldHistory & ((1 << KB_HELD_WINDOW) - 1)), all = Integer.bitCount(d.kbHeldHistory);
         int most = KB_HELD_MAX + (d.pingsHung > 0.2 ? 2 : d.pingsHung > 0.1 ? 1 : 0);
         if (escaped && (count > most || all > KB_HELD_ALL_MAX)) {
-            return Enforcer.handle(m.p, d, CheckId.VELOCITY, fmt("held %d of the last %d pushes until unjudgeable (%d ticks, %s)",
+            return Enforcer.handle(p, d, CheckId.VELOCITY, fmt("held %d of the last %d pushes until unjudgeable (%d ticks, %s)",
                     count > most ? count : all, count > most ? KB_HELD_WINDOW : KB_HELD_ALL,
-                    d.clientTicks - v.uncertainFromClientTick, v.add ? "added" : "set"));
+                    v.uncertainFromClientTick == Long.MIN_VALUE ? 0 : d.clientTicks - v.uncertainFromClientTick, v.add ? "added" : "set"));
         }
         return DropDecision.PASS;
     }
@@ -2583,13 +3389,18 @@ public final class MovementChecks {
         if (vh < 1.0e-6) return 0.0;
         double along = vh;
         if (v.add) {
-            double lastDrag = Double.isNaN(d.lastDrag) ? m.drag : d.lastDrag;
+            double lastDrag = !Double.isNaN(d.lastDrag) ? d.lastDrag : Double.isNaN(d.lastDragAlt) ? m.drag : Math.min(m.drag, d.lastDragAlt);
             along += Math.min(carriedAlong(m, v.x / vh, v.z / vh) * lastDrag * m.carryScale, m.boostAlong(v.x / vh, v.z / vh));
         }
         if (d.possiblySlowed) along *= 0.6;
         along -= accel + (m.takeoff ? SPRINT_JUMP_BOOST : 0.0) + crowdPush(m, -v.x, -v.z);
-        double drag = Double.isNaN(m.dragAlt) ? m.drag : Math.min(m.drag, m.dragAlt);
-        return Math.max(0.0, along) * drag * m.stuckScale;
+        return Math.max(0.0, along) * leastKept(m) * m.stuckScale;
+    }
+
+    /** The least this tick can have left of the player's speed, whatever it was slid on (see {@link #frictions}). */
+    private static double leastKept(Move m) {
+        double keep = Double.isNaN(m.dragAlt) ? m.drag : Math.min(m.drag, m.dragAlt);
+        return Double.isNaN(m.firmDrag) ? keep : Math.min(keep, m.firmDrag);
     }
 
     private static DropDecision verticalKnockback(Move m, ClientState.Velocity v) {
@@ -2599,19 +3410,51 @@ public final class MovementChecks {
         if (dy > fallLow(m.d, m.tick, v.y, gravity) - 0.02 && dy < fallHigh(m.d, m.tick, v.y, gravity) + 0.02) {
             return DropDecision.PASS; // applied a tick earlier
         }
+        // More of what was sent may have come with it: a blast from above takes something off the rise, another hit replaces it.
+        for (ClientState.Velocity w : m.pushes) if (!w.add && w.y < v.y && Math.abs(dy - w.y) < 0.02) return DropDecision.PASS;
         if (m.climbable || m.inWater || m.inLava || m.inOtherFluid || m.verticalModifier || takesPush(m)) return DropDecision.PASS;
         // Head room: a ceiling clips the rise.
-        AABB above = new AABB(m.prevBox.minX, m.prevBox.maxY, m.prevBox.minZ, m.prevBox.maxX, m.prevBox.maxY + v.y, m.prevBox.maxZ);
-        if (!m.p.level().noCollision(m.p, above)) return DropDecision.PASS;
-        if (pistonNearby(m) || riseGivenUp(m, v.y)) return DropDecision.PASS;
+        AABB above = new AABB(m.prevBox.minX, m.prevBox.maxY, m.prevBox.minZ, m.prevBox.maxX, m.prevBox.maxY + v.y, m.prevBox.maxZ)
+                .deflate(OVERLAP, 0.0, OVERLAP);                       // (not the wall beside it)
+        if (!m.p.level().noCollision(m.p, above) || hitCeiling(m) || noRoom(m)
+                || BlockChanges.openedSince(m.p.level(), above, m.uncertainSince(), m.p.getId(), b -> b.intersects(above))) return DropDecision.PASS;
+        if (pistonNearby(m) || riseGivenUp(m, v)) return DropDecision.PASS;
         return Enforcer.handle(m.p, m.d, CheckId.VELOCITY, fmt("vertical dy=%.3f push=%.3f", dy, v.y));
     }
 
     /** True if something solid (a block, a boat, a shulker, the world border) sits just beyond the player in the
      *  push direction, so the push can't carry them. */
     private static boolean blockedTowards(ServerPlayer p, AABB box, double dirX, double dirZ) {
-        AABB ahead = box.move(dirX * 0.1, 0.0, dirZ * 0.1).deflate(0.0, INSIDE_BLOCK_EPS, 0.0);
+        // (A wall beside the player is in the way of nothing that goes along it.)
+        AABB ahead = box.move(dirX * 0.1, 0.0, dirZ * 0.1).deflate(dirX == 0.0 ? OVERLAP : 0.0, INSIDE_BLOCK_EPS, dirZ == 0.0 ? OVERLAP : 0.0);
         return !p.level().noCollision(p, ahead);
+    }
+
+    /**
+     * This body as tall as the client may have it by now. It stands up at the end of its own tick, and the server in its next one: moves that
+     * arrive together with that are still judged by the low body here, while the head has long run into something.
+     */
+    private static AABB upright(Move m, AABB box) {
+        if (Double.isNaN(m.tallest)) m.tallest = tallest(m);
+        return m.tallest <= box.getYsize() + CONTACT ? box : new AABB(box.minX, box.minY, box.minZ, box.maxX, box.minY + m.tallest, box.maxZ);
+    }
+
+    /** Was the sneak key down before this tick already? (A client changes its body at the end of a tick: the first one with the key is upright.) */
+    private static boolean sneaks(Move m) {
+        return m.p.isShiftKeyDown() && m.d.shiftAtTickEnd;
+    }
+
+    private static double tallest(Move m) {
+        Pose now = m.p.getPose();
+        boolean low = now == Pose.CROUCHING || now == Pose.SWIMMING || now == Pose.FALL_FLYING && (!m.p.isFallFlying() || m.d.glideInterrupted());
+        if (!low || m.inWater) return 0.0;
+        for (Pose pose : new Pose[] {Pose.STANDING, Pose.CROUCHING}) {
+            if (pose == Pose.STANDING && sneaks(m)) continue;
+            double h = m.p.getDimensions(pose).height();
+            AABB up = new AABB(m.prevBox.minX, m.prevBox.minY, m.prevBox.minZ, m.prevBox.maxX, m.prevBox.minY + h, m.prevBox.maxZ);
+            if (h > m.prevBox.getYsize() + CONTACT && m.p.level().noCollision(m.p, up.deflate(CONTACT))) return h;
+        }
+        return 0.0;
     }
 
     /** How close a move that was stopped ends to what stopped it. */
@@ -2624,13 +3467,13 @@ public final class MovementChecks {
      */
     private static boolean stoppedOn(Move m, Direction.Axis axis, double dir) {
         if (Math.abs(dir) < STOP_CONTACT) return false;
-        AABB swept = m.prevBox.minmax(m.newBox).deflate(INSIDE_BLOCK_EPS);
+        AABB swept = upright(m, m.prevBox).minmax(upright(m, m.newBox)).deflate(OVERLAP, INSIDE_BLOCK_EPS, OVERLAP); // (what is only beside the way stops nothing)
         double face = dir > 0.0 ? m.newBox.max(axis) : m.newBox.min(axis);
         AABB slab = axis == Direction.Axis.X
                 ? new AABB(face - STOP_CONTACT, swept.minY, swept.minZ, face + STOP_CONTACT, swept.maxY, swept.maxZ)
                 : new AABB(swept.minX, swept.minY, face - STOP_CONTACT, swept.maxX, swept.maxY, face + STOP_CONTACT);
         Predicate<AABB> stops = b -> b.intersects(slab) && Math.abs((dir > 0.0 ? b.min(axis) : b.max(axis)) - face) <= STOP_CONTACT;
-        if (BlockChanges.openedSince(m.p.level(), slab, m.uncertainSince(), m.p.getId(), stops)) return true;
+        if (BlockChanges.openedSince(m.p.level(), slab, m.uncertainSince(), m.p.getId(), stops) || m.d.anyRefused(stops)) return true;
         for (VoxelShape shape : m.p.level().getCollisions(m.p, slab)) {
             if (shape.toAabbs().stream().anyMatch(stops)) return true;
         }
@@ -2663,6 +3506,64 @@ public final class MovementChecks {
     private static final int SILENT_AIR_TICKS = 4;
 
     /**
+     * A client tick that moved nobody, with a push that the client has: if there is a wall in the way of all of it, the wall has taken
+     * it, and nothing of it adds to the next. (Whoever just stands there with a push in the open still has it to answer for.)
+     */
+    private static DropDecision absorbed(ServerPlayer p, PlayerData d, long tick) {
+        List<ClientState.Velocity> sure = d.client.confirmedUpdates(d.tx.ackedSeq());
+        ClientState.Velocity v = ClientState.combine(sure, 0, sure.size());
+        if (v == null) return DropDecision.PASS;
+        AABB box = p.getBoundingBox();
+        long since = sinceLastMove(d, tick, HELD_BY_GONE_TICKS); // (what pushed it into a wall may have taken that wall as well)
+        boolean openX = Math.abs(v.x) >= STOP_CONTACT && !stoodAgainst(p, d, box, v.x, 0.0, since);
+        boolean openZ = Math.abs(v.z) >= STOP_CONTACT && !stoodAgainst(p, d, box, 0.0, v.z, since);
+        if (openX && !heldByEdge(p, d, box, v.x, 0.0, tick) || openZ && !heldByEdge(p, d, box, 0.0, v.z, tick)) return DropDecision.PASS;
+        if (!supported(p, d, box, tick) || v.y > d.client.gravity.min(d.tx, tick) && !ceilingAbove(p, box, CONTACT)) return DropDecision.PASS;
+        d.client.consumeVelocity(d.tx.ackedSeq());
+        if (openX || openZ) keepHeldPush(p, d, openX ? v.x : 0.0, openZ ? v.z : 0.0, v.add, box, tick);
+        if (v.horizontal() < KB_MIN_SPEED || v.exempted) return DropDecision.PASS;
+        return heldPushes(p, d, v, !v.judge || !placed(d, v), stuckIn(p, d, box));
+    }
+
+    /** What an edge keeps a sneaker from is still theirs in the next tick, unlike what runs into a wall (see {@link #keepBackedOffSpeed}). */
+    private static void keepHeldPush(ServerPlayer p, PlayerData d, double x, double z, boolean add, AABB box, long tick) {
+        double drag = Double.isNaN(d.lastDrag) ? 0.0 : d.lastDrag;
+        d.lastDx = x + (add && x * d.lastDx > 0.0 ? d.lastDx * drag : 0.0);
+        d.lastDz = z + (add && z * d.lastDz > 0.0 ? d.lastDz * drag : 0.0);
+        d.lastHoriz = Math.hypot(d.lastDx, d.lastDz);
+        d.heldBackDx = d.heldBackDz = 0.0;
+        BlockPos below = p.level().findSupportingBlock(p, new AABB(box.minX, box.minY - 1.0e-6, box.minZ, box.maxX, box.minY, box.maxZ))
+                .map(pos -> pos.atY(Mth.floor(box.minY - 0.500001F))).orElseGet(p::getBlockPosBelowThatAffectsMyMovement);
+        double friction = p.level().getBlockState(below).getFriction(p.level(), below, p);
+        d.lastDrag = ClientState.modifiedKeep(friction, d.client.frictionModifier.max(d.tx, tick)) * d.client.airKeepMin(d.tx, tick);
+        d.lastDragAlt = Double.NaN;
+        d.pushHeldBack = true;
+    }
+
+    /** Another tick stood at that edge: the ground takes its share of it. */
+    private static void wearHeldPush(PlayerData d) {
+        d.lastDx *= d.lastDrag;
+        d.lastDz *= d.lastDrag;
+        d.lastHoriz *= d.lastDrag;
+        d.pushHeldBack = d.lastHoriz > SNEAKS_ON;
+    }
+
+    /** What somebody who goes on sneaking at an edge has by that alone, and a little more. */
+    private static final double SNEAKS_ON = 0.07;
+
+    /** Does sneaking keep the player from going that way at all (Player#maybeBackOffFromEdge)? */
+    private static boolean heldByEdge(ServerPlayer p, PlayerData d, AABB box, double dx, double dz, long tick) {
+        if (!p.isShiftKeyDown() || p.getAbilities().flying) return false;
+        AABB there = box.move(Math.signum(dx) * EDGE_STEP, 0.0, Math.signum(dz) * EDGE_STEP).deflate(OVERLAP, 0.0, OVERLAP);
+        return p.level().noCollision(p, new AABB(there.minX, box.minY - d.client.stepHeight.min(d.tx, tick), there.minZ, there.maxX, box.minY - OVERLAP, there.maxZ));
+    }
+
+    /** Something here, or just before, takes hold of the player and may have taken a push with it. */
+    private static boolean stuckIn(ServerPlayer p, PlayerData d, AABB box) {
+        return verticalModifier(p, box) || d.lastSpecialMoveTick != Long.MIN_VALUE && d.clientTicks - d.lastSpecialMoveTick <= SPECIAL_CARRY_TICKS;
+    }
+
+    /**
      * Called at each client tick-end. A vanilla client in the air always sends its position (gravity moves it far
      * past the 2e-4 send threshold every tick), so a client that keeps ticking while its player hangs in the air
      * and never reports a position is holding itself up by silence — the server leaves an unreported player
@@ -2670,22 +3571,33 @@ public final class MovementChecks {
      */
     public static DropDecision onClientTickEnd(ServerPlayer p, PlayerData d, long tick) {
         boolean moved = d.movedThisTick;
+        DropDecision taken = DropDecision.PASS;
         d.movedThisTick = false;
         if (!moved) {
             // A client standing still sends no position, and the teleport and mount graces are counted in moves:
             // without this they would wait, still open, for the first moves the player makes however much later.
             if (d.teleportMovesLeft > 0) d.teleportMovesLeft--;
             if (d.vehicleMovesLeft > 0) d.vehicleMovesLeft--;
+            if (d.pushHeldBack) wearHeldPush(d);
+            if (d.hasLastMove && d.tickEndSeen) taken = absorbed(p, d, tick);
+            // (Whoever has a push and does not move by it has it no longer in the next tick: they don't add up.)
+            // But it has not answered for it either: nothing in the open takes a push and stands still.
+            if (d.tickEndSeen) {
+                boolean free = !Exemptions.movement(p, d, tick).full() && !p.isDeadOrDying() && !p.isSleeping() && !stuckIn(p, d, p.getBoundingBox());
+                for (ClientState.Velocity v : d.client.keepNewest(d.ackSeqTickBefore)) {
+                    if (free && v.judge && !v.exempted && !v.unwatched && v.horizontal() >= KB_MIN_SPEED) taken = taken.or(pushEscaped(p, d, v, true));
+                }
+            }
         }
-        if (moved || !d.hasLastMove || !d.tickEndSeen) return DropDecision.PASS;
+        if (moved || !d.hasLastMove || !d.tickEndSeen) return taken;
         if (!hangingInAir(p, d, tick) || onIgnoredClick(p, d, p.getBoundingBox())) {
             d.silentAirTicks = 0;
-            return DropDecision.PASS;
+            return taken;
         }
         if (++d.silentAirTicks >= SILENT_AIR_TICKS) {
-            return Enforcer.handle(p, d, CheckId.FLY, fmt("silent air ticks=%d", d.silentAirTicks));
+            return taken.or(Enforcer.handle(p, d, CheckId.FLY, fmt("silent air ticks=%d", d.silentAirTicks)));
         }
-        return DropDecision.PASS;
+        return taken;
     }
 
     /**
@@ -2694,7 +3606,7 @@ public final class MovementChecks {
      * loading one is not "loaded" yet.
      */
     public static DropDecision onServerTick(ServerPlayer p, PlayerData d, long tick) {
-        if (!d.hasLastMove || d.lastPositionTick == Long.MIN_VALUE || !p.connection.hasClientLoaded()) return DropDecision.PASS;
+        if (!d.hasLastMove || d.lastPositionTick == Long.MIN_VALUE || !p.connection.hasClientLoaded() || d.loading(tick)) return DropDecision.PASS;
         if (tick - d.lastPositionTick < 20 || d.tx.ackedSeq() - d.ackSeqAtLastPosition < 10) return DropDecision.PASS;
         if (!hangingInAir(p, d, tick)) return DropDecision.PASS;
         if ((tick - d.lastPositionTick) % 20 != 0) return DropDecision.PASS; // report once a second
@@ -2718,6 +3630,16 @@ public final class MovementChecks {
     // =====================================================================================================
 
     /**
+     * Powder snow holds whoever has fallen more than 2.5 blocks for one tick, 0.9 high ({@code PowderSnowBlock#getCollisionShape}). That goes
+     * by the fall the entity itself has counted, which a player who is simulated on the server has set back by the time this is asked.
+     */
+    private static boolean caughtBySnow(Level level, PlayerData d, AABB box) {
+        double y = Math.floor(box.minY);
+        return Math.max(d.fall1, d.fall2) > 0.55 && Math.abs(box.minY - y - 0.9F) < 1.0e-5
+                && anyBlockIn(level, new AABB(box.minX, y + 0.4, box.minZ, box.maxX, y + 0.5, box.maxZ).deflate(1.0e-7, 0.0, 1.0e-7), s -> s.is(Blocks.POWDER_SNOW));
+    }
+
+    /**
      * Lag-compensated "is something under these feet". Server-authoritative (the client's onGround claim is never
      * consulted), plus the two things the client may legitimately see differently: blocks under the feet that
      * changed since the last tick it acknowledged, and platform entities (boats, shulkers, a happy ghast) at any
@@ -2727,7 +3649,7 @@ public final class MovementChecks {
     static boolean supported(ServerPlayer p, PlayerData d, AABB box, long tick) {
         AABB slab = under(box, GROUND_PROBE);
         Level level = p.level();
-        if (!level.noCollision(p, slab) || d.onRefusedBlock(box)) return true;
+        if (!level.noCollision(p, slab) || d.onRefusedBlock(box) || caughtBySnow(level, d, box)) return true;
         long acked = d.tx.ackedTick();
         long since = acked == Long.MIN_VALUE ? tick - 40 : acked - 1;
         if (BlockChanges.floorChangedSince(level, slab.expandTowards(0.0, -0.6, 0.0), since)) return true;
@@ -2741,28 +3663,61 @@ public final class MovementChecks {
         return false;
     }
 
+    /** The client drops a vertical speed below this ({@code LivingEntity#aiStep}). */
+    private static final double DROPPED = 0.003;
+
     /** Did a push leave the player with no downward speed, so that the floor was not run into (and gave no onGround)? */
     private static boolean pushedLevel(Move m) {
-        double idle = fallHigh(m.d, m.tick, 0.0, m.d.client.gravity.min(m.d.tx, m.tick));
+        double g = m.d.client.gravity.min(m.d.tx, m.tick);
+        double[] idle = {fallHigh(m.d, m.tick, 0.0, g), fallHigh(m.d, m.tick, m.d.lastDeltaY, g)}; // from standing, and from a fall
         for (ClientState.Velocity v : m.pushes) {
-            double y = v.add ? idle + v.y : v.y;
-            if (y >= -0.003 && y < 0.01) return true; // (below 0.003 the client drops it)
+            for (double from : idle) {
+                double y = v.add ? from + v.y : v.y;
+                if (y >= -DROPPED && y < 0.01) return true;
+            }
         }
         return false;
     }
 
     /** Was it a jump or a push that did not rise (see {@link #riseGivenUp}), going by what the client says of the ground as well? */
     private static boolean stayedDown(Move m) {
-        if (m.claim || !m.d.lastClaim) return false;
-        if (riseGivenUp(m, m.d.client.jumpPower.max(m.d.tx, m.tick))) return true;
-        for (ClientState.Velocity v : m.pushes) if (v.y > 0.0 && riseGivenUp(m, v.y)) return true;
+        if (m.claim) return false;
+        boolean lid = noRoom(m);
+        if (m.d.lastClaim && (lid || riseGivenUp(m, m.d.client.jumpPower.max(m.d.tx, m.tick)))) return true;
+        for (ClientState.Velocity v : m.pushes) if (v.y > 0.0 && (lid || m.d.lastClaim && riseGivenUp(m, v))) return true;
         return false;
+    }
+
+    /** Was the ceiling on the head already, so that a jump or a push upwards doesn't show? (Someone who sneaks under slabs a block and a half up.) */
+    private static boolean noRoom(Move m) {
+        return Math.abs(m.dy) <= 1.0e-9 && (headAt(m, m.prevBox.maxY) || headAtOther(m, m.prevBox) || headAt(m, m.prevBox.minY + m.d.lastHeight) || stoodUp(m));
     }
 
     /** Did this move rise until the head met something? (A client changes its pose at the end of a tick: the body was the last move's.) */
     private static boolean hitCeiling(Move m) {
-        return m.dy > 1.0e-9 && (headAt(m, m.newBox.maxY)
-                || m.d.lastHeight > m.newBox.getYsize() + CONTACT && headAt(m, m.newBox.minY + m.d.lastHeight) || standsUnder(m));
+        return m.dy > 1.0e-9 && (headAt(m, m.newBox.maxY) || headAtOther(m, m.newBox)
+                || m.d.lastHeight > m.newBox.getYsize() + CONTACT && headAt(m, m.newBox.minY + m.d.lastHeight) || standsUnder(m) || stoodUp(m));
+    }
+
+    /**
+     * Is there a ceiling above a player who may have stood up already? (The client does at the end of its tick, the server once in its
+     * own.) Or above one who can't have yet: what kept the body down is gone here, and to the client it isn't.
+     */
+    private static boolean stoodUp(Move m) {
+        if (m.d.poseChangeTick >= m.uncertainSince() && (m.d.prevPoseBefore == Pose.CROUCHING || m.d.prevPoseBefore == Pose.SWIMMING)) {
+            for (Pose pose : new Pose[] {Pose.CROUCHING, Pose.SWIMMING}) {
+                double low = m.p.getDimensions(pose).height();
+                if (low < m.prevBox.getYsize() - CONTACT && headAtGone(m, m.newBox.minY + low)) return true;
+            }
+        }
+        if (m.p.getPose() != Pose.CROUCHING && m.p.getPose() != Pose.SWIMMING || m.inWater) return false;
+        for (Pose pose : new Pose[] {Pose.STANDING, Pose.CROUCHING}) {
+            double h = m.p.getDimensions(pose).height();
+            if (h <= m.prevBox.getYsize() + CONTACT || pose == Pose.STANDING && sneaks(m)) continue;
+            AABB up = new AABB(m.prevBox.minX, m.prevBox.minY, m.prevBox.minZ, m.prevBox.maxX, m.prevBox.minY + h, m.prevBox.maxZ);
+            if (m.p.level().noCollision(m.p, up.deflate(CONTACT)) && headAt(m, m.newBox.minY + h)) return true;
+        }
+        return false;
     }
 
     /** Is there a ceiling just above the head of a player who glides here, but may be on foot, and so stand upright? */
@@ -2773,7 +3728,29 @@ public final class MovementChecks {
     }
 
     private static boolean headAt(Move m, double top) {
-        return !m.p.level().noCollision(m.p, new AABB(m.prevBox.minX, top, m.prevBox.minZ, m.prevBox.maxX, top + CONTACT, m.prevBox.maxZ));
+        return !m.p.level().noCollision(m.p, headRoom(m, top)) || headAtGone(m, top);
+    }
+
+    /**
+     * The same for a client that has another body by now than the server knows of: that one gives it a new pose once in its own tick,
+     * and a client that had been silent sends the key and all the moves after it in one.
+     */
+    private static boolean headAtOther(Move m, AABB box) {
+        for (double height : Eyes.heights(m.p, m.d, m.tick)) {
+            if (Math.abs(height - box.getYsize()) > CONTACT && headAt(m, box.minY + height)) return true;
+        }
+        return false;
+    }
+
+    private static AABB headRoom(Move m, double top) {
+        return new AABB(m.prevBox.minX, top, m.prevBox.minZ, m.prevBox.maxX, top + CONTACT, m.prevBox.maxZ);
+    }
+
+    /** One that the same blast took is still there to the client, and so is one of its own that the server refused. */
+    private static boolean headAtGone(Move m, double top) {
+        AABB over = headRoom(m, top);
+        Predicate<AABB> stops = b -> b.intersects(over) && b.minY >= top - CONTACT;
+        return m.d.anyRefusedCeiling(stops) || BlockChanges.openedSince(m.p.level(), over, m.uncertainSince(), m.p.getId(), stops);
     }
 
     /**
@@ -2781,12 +3758,51 @@ public final class MovementChecks {
      * then. When that runs into something, a player on the ground tries the heights of the steps around instead, and the
      * floor's own is one of them: towards the edge of a low ceiling the move goes all the way sideways and stays down.
      */
+    private static boolean riseGivenUp(Move m, ClientState.Velocity v) {
+        return riseGivenUp(m, v.y, expected(m, v, false, carryDrags(m)[0]));
+    }
+
+    /** The same for a jump. */
     private static boolean riseGivenUp(Move m, double up) {
+        double[] e = expected(m, null, false, carryDrags(m)[0]);
+        if (m.sprinting) {
+            double r = Math.toRadians(m.yaw);
+            e[0] -= Math.sin(r) * SPRINT_JUMP_BOOST;
+            e[1] += Math.cos(r) * SPRINT_JUMP_BOOST;
+        }
+        return riseGivenUp(m, up, e);
+    }
+
+    /** @param e the way along that the move was to go */
+    private static boolean riseGivenUp(Move m, double up, double[] e) {
         if (!m.prevGround || m.dy < 0.0 || m.dy > CONTACT && !m.newSupported || m.dx == 0.0 && m.dz == 0.0) return false;
-        double room = Entity.collideBoundingBox(m.p, new Vec3(0.0, up, 0.0), m.prevBox, m.p.level(), List.of()).y;
+        if (riseGivenUp(m, up, e, m.prevBox)) return true;
+        // (Who begins to sneak does that tick's move upright still: the server may have another body for it already.)
+        for (double height : Eyes.heights(m.p, m.d, m.tick)) {
+            if (Math.abs(height - m.prevBox.getYsize()) <= CONTACT) continue;
+            AABB box = new AABB(m.prevBox.minX, m.prevBox.minY, m.prevBox.minZ, m.prevBox.maxX, m.prevBox.minY + height, m.prevBox.maxZ);
+            if (m.p.level().noCollision(m.p, box.deflate(CONTACT)) && riseGivenUp(m, up, e, box)) return true;
+        }
+        return false;
+    }
+
+    private static boolean riseGivenUp(Move m, double up, double[] e, AABB body) {
+        double room = Entity.collideBoundingBox(m.p, new Vec3(0.0, up, 0.0), body, m.p.level(), List.of()).y;
         if (room <= m.dy + CONTACT) return false;
-        AABB path = m.prevBox.deflate(CONTACT).move(0.0, room, 0.0).expandTowards(m.dx, 0.0, m.dz);
-        return !m.p.level().noCollision(m.p, path) || BlockChanges.changedSince(m.p.level(), path, m.uncertainSince());
+        AABB path = body.deflate(CONTACT).move(0.0, room, 0.0).expandTowards(m.dx, 0.0, m.dz);
+        if (!m.p.level().noCollision(m.p, path)) return true;
+        // Or past where this one ended: against a carpet, with a slab next to that which only the raised one gets to.
+        Vec3 raised = Entity.collideBoundingBox(m.p, new Vec3(further(m.dx, e[0]), up, further(m.dz, e[1])), body, m.p.level(), List.of());
+        if (raised.x * raised.x + raised.z * raised.z < m.dx * m.dx + m.dz * m.dz - 1.0e-7) return true;
+        // Something that only the client still has: ahead, that is. What is over the head stops the rise, and lets that much of it show.
+        AABB over = body.deflate(CONTACT).expandTowards(0.0, up, 0.0);
+        Predicate<AABB> ahead = b -> b.intersects(path) && !b.intersects(over);
+        return m.d.anyRefusedCeiling(ahead) || BlockChanges.openedSince(m.p.level(), path, m.uncertainSince(), m.p.getId(), ahead);
+    }
+
+    /** What was to be moved along one axis: what was, or what came with the player if that is more of the same. */
+    private static double further(double made, double meant) {
+        return made * meant >= 0.0 && Math.abs(meant) > Math.abs(made) ? meant : made;
     }
 
     /** Is this vertical motion that of a body in the air: the last one under gravity, a jump, or a push? */
@@ -2794,8 +3810,17 @@ public final class MovementChecks {
         PlayerData d = m.d;
         if (m.pushes.length > 0 || m.gliding || hitCeiling(m)) return true;
         if (m.prevGround && m.dy >= d.client.jumpPower.min(d.tx, m.tick) - 0.01) return true;
+        // Thrown up by slime, or by some that has gone.
+        double back = m.prevGround && m.dy > 0.0 && d.lastDeltaY < 0.0 ? blockRebound(m) : 0.0;
+        if (back > 0.0 && m.dy <= back + 0.01) return true;
+        // Coming up out of water, however slowly: a push takes it over the bank a hair above the ground.
+        if (m.dy > 0.0 && (inAnyFluid(m.p.level(), m.prevBox) || d.lastFluidMoveTick != Long.MIN_VALUE && d.clientTicks - d.lastFluidMoveTick <= 1)) return true;
         // Still rising, and slowed by more than gravity: out of water, or through a web.
-        if (m.dy > 0.1 && m.dy <= d.lastDeltaY) return true;
+        if (m.dy > 0.1 && (m.dy <= d.lastDeltaY || inAnyFluid(m.p.level(), m.prevBox))) return true; // (asked before inWater is known)
+        // Sinking in water, or out of it with what it sank at (LivingEntity#getFluidFallingAdjustedMovement): less than any fall, but
+        // it goes down all the time, so it is on nothing yet.
+        if (m.dy < 0.0 && m.dy <= Math.min(0.0, d.lastDeltaY * 0.8) - d.client.gravity.min(d.tx, m.tick) / 16.0 + DROPPED
+                && (inAnyFluid(m.p.level(), m.prevBox) || d.lastFluidMoveTick != Long.MIN_VALUE && d.clientTicks - d.lastFluidMoveTick <= 1)) return true;
         // Off an edge, or off a block that has just gone: a fall that starts from standing.
         if (m.prevGround && Math.abs(m.dy - fallHigh(d, m.tick, 0.0, d.client.gravity.min(d.tx, m.tick))) < 0.01) return true;
         double least = d.client.gravity.min(d.tx, m.tick);
@@ -2822,29 +3847,45 @@ public final class MovementChecks {
         PlayerData d = m.d;
         Level level = m.p.level();
         double fall = m.prevGround ? 0.0 : fallLow(d, m.tick, d.lastDeltaY, d.client.gravity.max(d.tx, m.tick));
+        // (A push may press it down to the floor.)
+        if (!m.prevGround) {
+            double own = fall;
+            for (ClientState.Velocity v : m.pushes) fall = Math.min(fall, v.add ? own + v.y : v.y);
+        }
         if (m.horiz < 1.0e-3 || m.dy > d.client.stepHeight.max(d.tx, m.tick) + 1.0e-3 || m.dy < fall) return false;
         // In the tick after an edge the player still has the onGround of the last move, and steps from the height it had: also
         // onto something no higher, which a fall is kept from by it. But one such step is not the ground for the next.
         boolean offEdge = m.groundClient && !m.groundNow && !d.lastSteppedOver;
         if (m.prevGround && !offEdge && (!m.groundNow || m.dy <= 1.0e-9)) return false;
-        if (!m.prevGround && (fall >= 0.0 || level.noCollision(m.p, m.prevBox.expandTowards(0.0, fall, 0.0)))) return false;
+        if (!m.prevGround && (fall >= 0.0 || level.noCollision(m.p, m.prevBox.deflate(FLUSH, 0.0, FLUSH).expandTowards(0.0, fall, 0.0)))) return false;
         // One axis at a time, the longer first; at the height of its top, not half way up it.
         AABB corner = m.prevBox.move(Math.abs(m.dx) < Math.abs(m.dz) ? 0.0 : m.dx, 0.0, Math.abs(m.dx) < Math.abs(m.dz) ? m.dz : 0.0);
-        return topAt(m, m.prevBox.minmax(corner)) || topAt(m, corner.minmax(m.newBox));
+        return topAt(m, m.prevBox.minmax(corner), true) || topAt(m, corner.minmax(m.newBox), true);
     }
 
-    /** Is there the top of something at the height this move ended at, under {@code path}? */
-    private static boolean topAt(Move m, AABB path) {
+    /**
+     * Is there the top of something at the height this move ended at, under {@code path}?
+     *
+     * @param floor something that may hold the player up (see {@link PlayerData#noteRefused})
+     */
+    private static boolean topAt(Move m, AABB path, boolean floor) {
         double feet = m.newBox.minY;
         AABB slab = new AABB(path.minX + CONTACT, feet - CONTACT, path.minZ + CONTACT, path.maxX - CONTACT, feet, path.maxZ - CONTACT);
         for (VoxelShape shape : m.p.level().getCollisions(m.p, slab)) {
             for (AABB b : shape.toAabbs()) {
-                if (!b.intersects(slab) || Math.abs(b.maxY - feet) > CONTACT) continue;
-                AABB over = b.intersect(slab); // a wall is made of blocks with tops too, but with the next one on them
-                if (m.p.level().noCollision(m.p, new AABB(over.minX, feet + CONTACT, over.minZ, over.maxX, feet + 0.01, over.maxZ))) return true;
+                if (openTop(m, b, slab)) return true;
             }
         }
-        return false;
+        // Or of something only the client still has.
+        Predicate<AABB> top = b -> openTop(m, b, slab);
+        return BlockChanges.openedSince(m.p.level(), slab, m.uncertainSince(), m.p.getId(), top) || (floor ? m.d.anyRefusedFloor(top) : m.d.anyRefused(top));
+    }
+
+    /** Does {@code b} end at the top of {@code slab}, with room above? (A wall is made of blocks with tops too, but with the next one on them.) */
+    private static boolean openTop(Move m, AABB b, AABB slab) {
+        if (!b.intersects(slab) || Math.abs(b.maxY - slab.maxY) > CONTACT) return false;
+        AABB over = b.intersect(slab);
+        return m.p.level().noCollision(m.p, new AABB(over.minX, slab.maxY + CONTACT, over.minZ, over.maxX, slab.maxY + 0.01, over.maxZ));
     }
 
     private static boolean insideBlock(ServerPlayer p, AABB box) {
@@ -2853,15 +3894,46 @@ public final class MovementChecks {
 
     /** Is a solid block pressed against any horizontal face of the player? Blocks only. */
     private static boolean adjacentWall(ServerPlayer p, AABB b) {
-        double e = 0.05, y0 = b.minY + 0.1, y1 = b.maxY - 0.1;
-        AABB[] faces = {
+        return adjacentWall(p, b, 0.1);
+    }
+
+    private static boolean adjacentWall(ServerPlayer p, AABB b, double above) {
+        for (AABB face : faces(b, above)) {
+            if (!p.level().noBlockCollision(p, face)) return true;
+        }
+        return false;
+    }
+
+    /** The space right beside a body, on each of its sides, from {@code above} its feet to a little below its head. */
+    private static AABB[] faces(AABB b, double above) {
+        double e = 0.05, y0 = b.minY + above, y1 = b.maxY - 0.1;
+        return new AABB[] {
             new AABB(b.minX - e, y0, b.minZ, b.minX, y1, b.maxZ),
             new AABB(b.maxX, y0, b.minZ, b.maxX + e, y1, b.maxZ),
             new AABB(b.minX, y0, b.minZ - e, b.maxX, y1, b.minZ),
             new AABB(b.minX, y0, b.maxZ, b.maxX, y1, b.maxZ + e),
         };
-        for (AABB face : faces) {
-            if (!p.level().noBlockCollision(p, face)) return true;
+    }
+
+    /**
+     * May the last move have run into a bank ({@code LivingEntity#jumpOutOfFluid})? One whose top is a hair above the feet does; so
+     * does one that the player ran into with one axis of the move and then slid past with the other, and one that only the client
+     * still has.
+     */
+    private static boolean atBank(Move m) {
+        AABB b = m.prevBox, from = m.d.lastStartBox;
+        List<AABB> ends = new ArrayList<>(List.of(b));
+        if (from != null) {
+            ends.add(b.move(from.minX - b.minX, 0.0, 0.0));
+            ends.add(b.move(0.0, 0.0, from.minZ - b.minZ));
+        }
+        Level level = m.p.level();
+        long since = sinceLastMove(m, HELD_BY_GONE_TICKS);
+        for (AABB end : ends) {
+            for (AABB face : faces(end, 1.0e-3)) {
+                if (!level.noBlockCollision(m.p, face) || BlockChanges.openedSince(level, face, since, m.p.getId(), face::intersects)
+                        || m.d.anyRefused(face::intersects)) return true;
+            }
         }
         return false;
     }
@@ -2947,7 +4019,7 @@ public final class MovementChecks {
      * footprint: a player bounces off whatever holds them up, also with only an edge of them on it.
      */
     private static AABB underFeet(AABB box) {
-        return new AABB(box.minX + 1.0e-3, box.minY - 2.0, box.minZ + 1.0e-3, box.maxX - 1.0e-3, box.minY, box.maxZ - 1.0e-3);
+        return new AABB(box.minX + FLUSH, box.minY - 2.0, box.minZ + FLUSH, box.maxX - FLUSH, box.minY, box.maxZ - FLUSH);
     }
 
     /**

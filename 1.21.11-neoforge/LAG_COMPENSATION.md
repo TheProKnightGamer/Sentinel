@@ -19,12 +19,14 @@ That replaces "the player's ping" (the keepalive average, which the client contr
 Two details matter:
 
 - **Stream order on the server.** Vanilla handles pongs on the Netty thread, ahead of the game packets that
-  arrived before them. Sentinel intercepts its own pongs in the firewall handler and replays them onto
+  arrived before them. Sentinel intercepts its own pongs in the firewall handler (the ids are disguised as another
+  anticheat's, so it knows them by their place in the stream, other mods' pings included) and replays them onto
   `MinecraftServer#packetProcessor`, the same queue the game packets are drained from, so the server thread
   sees each acknowledgement exactly between the packets it arrived between. (`server.execute` would not do:
   it is a different queue, drained at a different point in the tick.)
-- **Integrity.** An honest client answers every ping, once, in order. A pong that is out of order, unknown or
-  missing for `transactionTimeoutSeconds` is a `transaction` violation. Grace windows based on
+- **Integrity.** An honest client answers every ping, once, in order. A pong that is out of order or
+  missing for `transactionTimeoutSeconds` is a `transaction` violation, and so is one for the ping that goes out next (answered ahead);
+  any other that answers no open ping is ignored. Grace windows based on
   acknowledgements are also capped (`graceCapTicks`), so withholding pongs can never hold one open.
 
 ## What uses it

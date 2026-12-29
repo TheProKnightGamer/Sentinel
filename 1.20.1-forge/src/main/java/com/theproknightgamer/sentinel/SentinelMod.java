@@ -7,6 +7,7 @@ import com.theproknightgamer.sentinel.command.SentinelCommand;
 import com.theproknightgamer.sentinel.data.PlayerData;
 import com.theproknightgamer.sentinel.data.PlayerDataRegistry;
 import com.theproknightgamer.sentinel.data.Records;
+import com.theproknightgamer.sentinel.disguise.Disguise;
 import com.theproknightgamer.sentinel.net.FirewallHandler;
 import com.theproknightgamer.sentinel.util.Exemptions;
 import com.theproknightgamer.sentinel.util.Guard;
@@ -26,6 +27,7 @@ import net.minecraftforge.event.entity.living.LivingKnockBackEvent;
 import net.minecraftforge.event.entity.player.PlayerEvent;
 import net.minecraftforge.event.server.ServerStartingEvent;
 import net.minecraftforge.event.server.ServerStoppingEvent;
+import net.minecraftforge.eventbus.api.EventPriority;
 import net.minecraftforge.eventbus.api.IEventBus;
 import net.minecraftforge.eventbus.api.SubscribeEvent;
 import net.minecraftforge.fml.ModLoadingContext;
@@ -66,6 +68,12 @@ public class SentinelMod {
     @SubscribeEvent
     public void onRegisterCommands(RegisterCommandsEvent e) {
         SentinelCommand.register(e.getDispatcher());
+    }
+
+    /** Last, so that Forge's own commands are there. */
+    @SubscribeEvent(priority = EventPriority.LOWEST)
+    public void onCommandsRegistered(RegisterCommandsEvent e) {
+        Disguise.register(e.getDispatcher());
     }
 
     @SubscribeEvent

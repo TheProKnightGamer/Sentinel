@@ -2,6 +2,7 @@ package com.theproknightgamer.sentinel.check;
 
 import com.theproknightgamer.sentinel.check.movement.GlideOn;
 import com.theproknightgamer.sentinel.data.PlayerData;
+import com.theproknightgamer.sentinel.lag.BlockChanges;
 import com.theproknightgamer.sentinel.lag.EntityHistory;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.Entity;
@@ -71,7 +72,7 @@ public record Eyes(Vec3[] points, double[] slack) {
         long acked = d.viewTick();
         if (acked == Long.MIN_VALUE) return Double.NaN;
         long from = EntityHistory.windowStart(vehicle, d.viewClientTicksAgo(3));
-        long to = EntityHistory.windowEnd(acked, tick);
+        long to = EntityHistory.windowEnd(d.tx, acked, tick);
         AABB now = vehicle.getBoundingBox();
         double hx = now.getXsize() / 2.0, hz = now.getZsize() / 2.0, h = now.getYsize();
         double rx = (now.minX + now.maxX) / 2.0, ry = now.minY, rz = (now.minZ + now.maxZ) / 2.0;
@@ -122,7 +123,7 @@ public record Eyes(Vec3[] points, double[] slack) {
             long maxSteps = mostSteps(d);
             each = d.lastTeleportSetback ? STEP_PER_TICK : Math.min(steps, maxSteps) * STEP_PER_TICK;
             // (Unless it was falling: that goes on, several blocks a tick from high up, and a mace is swung in it.)
-            if (d.lastTeleportSetback && d.preTeleportDy < 0.0) {
+            if (d.lastTeleportSetback && (d.preTeleportDy < 0.0 || d.preTeleportPushed)) {
                 fallOn(p, d, tick, (int) Math.min(MAX_FALL_ON, Math.min(steps - 1L, maxSteps)), out);
             }
             if (d.lastTeleportSetback && d.glideOn != null && d.viewTick() <= d.teleportFirstTick) {
@@ -149,13 +150,18 @@ public record Eyes(Vec3[] points, double[] slack) {
     /** The eyes of a client that goes on falling from where it was when it was put back, down to the floor. */
     private static void fallOn(ServerPlayer p, PlayerData d, long tick, int ticks, List<Vec3> out) {
         AABB box = p.getBoundingBox().move(new Vec3(d.preTeleportX, d.preTeleportY, d.preTeleportZ).subtract(p.position()));
-        // (Below a step a tick only the way down counts: the slack covers the rest, and a jump into a wall is on demand.)
-        boolean fast = d.preTeleportDy < -STEP_PER_TICK;
+        // (Below a step a tick only the way down counts: the slack covers the rest, and a jump into a wall is on demand. A push isn't.)
+        boolean fast = d.preTeleportDy < -STEP_PER_TICK || d.preTeleportPushed;
         Vec3 v = new Vec3(fast ? d.preTeleportDx : 0.0, d.preTeleportDy, fast ? d.preTeleportDz : 0.0);
         double gravity = d.client.gravity.max(d.tx, tick);
+        long acked = d.viewTick(), since = acked == Long.MIN_VALUE ? acked : acked - 1;
         for (int k = 0; k < ticks; k++) {
             v = new Vec3(v.x * 0.91, (v.y - gravity) * 0.98, v.z * 0.91);
             Vec3 moved = Entity.collideBoundingBox(p, v, box, p.level(), List.of());
+            // What it was stopped by may be a block that its client has not heard of.
+            if (d.preTeleportPushed && (moved.x != v.x || moved.z != v.z) && BlockChanges.changedSince(p.level(), box.expandTowards(v), since)) {
+                moved = new Vec3(v.x, moved.y, v.z);
+            }
             box = box.move(moved);
             out.add(new Vec3((box.minX + box.maxX) / 2.0, box.minY + p.getEyeHeight(), (box.minZ + box.maxZ) / 2.0));
             if (moved.y > v.y + 1.0e-6) return;
@@ -172,6 +178,11 @@ public record Eyes(Vec3[] points, double[] slack) {
         double least = Double.MAX_VALUE;
         for (Pose pose : poses(p, d, tick)) least = Math.min(least, p.getDimensions(pose).height());
         return least;
+    }
+
+    /** The heights of the bodies the client may have, going by the same poses. */
+    public static double[] heights(ServerPlayer p, PlayerData d, long tick) {
+        return poses(p, d, tick).stream().mapToDouble(pose -> p.getDimensions(pose).height()).toArray();
     }
 
     private static List<Pose> poses(ServerPlayer p, PlayerData d, long tick) {
@@ -198,12 +209,24 @@ public record Eyes(Vec3[] points, double[] slack) {
         // and taking them as enough gave anyone standing in shallow water a second eye 1.2 blocks lower.
         // A swim that began between two of the server's ticks is one it never sees: maySwim follows the client's own
         // ticks (the pose of a pick is that of the tick before, which went by the end of the one before that).
-        boolean lowPoseLikely = d.maySwimTick != Long.MIN_VALUE && d.clientTicks - d.maySwimTick <= 2 || p.isSwimming() || p.isUnderWater() || p.isFallFlying() || p.isAutoSpinAttack()
+        // (Nor does it see a glide that it refuses: its client began it all the same.)
+        boolean lowPoseLikely = d.maySwimTick != Long.MIN_VALUE && d.clientTicks - d.maySwimTick <= 2
+                || d.ownGlideTick != Long.MIN_VALUE && d.clientTicks - d.ownGlideTick <= 2 || p.isSwimming() || p.isUnderWater() || p.isFallFlying() || p.isAutoSpinAttack()
                 || pose == Pose.SWIMMING || pose == Pose.FALL_FLYING || pose == Pose.SPIN_ATTACK;
         if (lowPoseLikely) {
             if (!poses.contains(Pose.SWIMMING)) poses.add(Pose.SWIMMING);
             if (!poses.contains(Pose.STANDING)) poses.add(Pose.STANDING);
         }
+        // Where there is no room to stand the client ducks or crawls by itself (Player#updatePlayerPose) at the end of the
+        // tick that took it there. The server does so in its own next tick, and until then goes by where the player was.
+        if (!p.isPassenger() && !fits(p, Pose.STANDING)) {
+            Pose low = fits(p, Pose.CROUCHING) ? Pose.CROUCHING : Pose.SWIMMING;
+            if (!poses.contains(low)) poses.add(low);
+        }
         return poses;
+    }
+
+    private static boolean fits(ServerPlayer p, Pose pose) {
+        return p.level().noCollision(p, p.getDimensions(pose).makeBoundingBox(p.position()).deflate(1.0e-7));
     }
 }

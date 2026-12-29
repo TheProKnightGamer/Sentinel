@@ -84,6 +84,10 @@ public final class TimerCheck {
         if (n != tickNanos) tickNanos = n;
     }
 
+    public static long tickNanos() {
+        return tickNanos;
+    }
+
     /** Netty-thread state, one per player (fields marked otherwise are the hand-offs). */
     public static final class State {
         long clock;

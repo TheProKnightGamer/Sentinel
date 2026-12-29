@@ -15,6 +15,7 @@ import net.minecraft.network.protocol.game.ServerboundMovePlayerPacket;
 import net.minecraft.network.protocol.game.ServerboundMoveVehiclePacket;
 import net.minecraft.network.protocol.game.ServerboundPlayerActionPacket;
 import net.minecraft.network.protocol.game.ServerboundPlayerCommandPacket;
+import net.minecraft.network.protocol.game.ServerboundPlayerLoadedPacket;
 import net.minecraft.network.protocol.game.ServerboundSetBeaconPacket;
 import net.minecraft.network.protocol.game.ServerboundSwingPacket;
 import net.minecraft.network.protocol.game.ServerboundUseItemOnPacket;
@@ -95,7 +96,8 @@ public abstract class ServerGamePacketListenerImplMixin implements SentinelConne
         // (The rotation in them is the client's own all the same, and this tick's attack was aimed with it.)
         if (this.awaitingPositionFromClient != null || !this.hasClientLoaded()) {
             SampleBridge.onIgnoredMove(this.player, packet.getX(this.player.getX()), packet.getY(this.player.getY()),
-                    packet.getZ(this.player.getZ()), packet.getYRot(0.0F), packet.getXRot(0.0F), packet.hasRotation(), packet.isOnGround());
+                    packet.getZ(this.player.getZ()), packet.getYRot(0.0F), packet.getXRot(0.0F), packet.hasPosition(), packet.hasRotation(),
+                    packet.isOnGround());
             return;
         }
 
@@ -173,6 +175,8 @@ public abstract class ServerGamePacketListenerImplMixin implements SentinelConne
                 || relatives.contains(Relative.DELTA_Z) || relatives.contains(Relative.ROTATE_DELTA);
         Vec3 v = change.deltaMovement();
         SampleBridge.onTeleport(this.player, v.x, v.y, v.z, keepVelocity);
+        PlayerData d = PlayerDataRegistry.get(this.player.getUUID());
+        if (d != null) d.teleportRelative(relatives.contains(Relative.X), relatives.contains(Relative.Y), relatives.contains(Relative.Z));
     }
 
     /**
@@ -187,6 +191,12 @@ public abstract class ServerGamePacketListenerImplMixin implements SentinelConne
         if (SampleBridge.onClientTickEnd(this.player, waiting).dropped()) {
             this.sentinel$setback();
         }
+    }
+
+    /** The client's level is ready. (Vanilla only counts down its own three seconds with it.) */
+    @Inject(method = "handleAcceptPlayerLoad", at = @At("RETURN"))
+    private void sentinel$onLoaded(ServerboundPlayerLoadedPacket packet, CallbackInfo ci) {
+        if (this.sentinel$live()) SampleBridge.onLoaded(this.player);
     }
 
     /**
